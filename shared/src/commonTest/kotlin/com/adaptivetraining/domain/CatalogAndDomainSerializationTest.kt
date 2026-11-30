@@ -2,12 +2,17 @@ package com.adaptivetraining.domain
 
 import com.adaptivetraining.data.catalog.BundledCatalogDataSource
 import com.adaptivetraining.domain.fixture.DefaultWeeklyPlanFixture
+import com.adaptivetraining.domain.model.AdaptationErrorCode
+import com.adaptivetraining.domain.model.AdaptationErrorPayload
+import com.adaptivetraining.domain.model.AdaptationStreamEvent
 import com.adaptivetraining.domain.model.AiTelemetryRecord
 import com.adaptivetraining.domain.model.CheckInEntry
 import com.adaptivetraining.domain.model.Exercise
 import com.adaptivetraining.domain.model.ExerciseSubstitution
 import com.adaptivetraining.domain.model.LocalAssessmentResult
 import com.adaptivetraining.domain.model.PlanAdaptationDiff
+import com.adaptivetraining.domain.model.PlanAdaptationRequest
+import com.adaptivetraining.domain.model.PlanAdaptationResponse
 import com.adaptivetraining.domain.model.ReadinessLevel
 import com.adaptivetraining.domain.validation.PlanValidationResult
 import com.adaptivetraining.domain.validation.PlanValidator
@@ -114,6 +119,55 @@ class CatalogAndDomainSerializationTest {
             )
         val encodedCheckIn = json.encodeToString(CheckInEntry.serializer(), checkIn)
         assertEquals(checkIn, json.decodeFromString(CheckInEntry.serializer(), encodedCheckIn))
+    }
+
+    @Test
+    fun adaptationApiAndStreamEventsRoundTripThroughJsonSerialization() {
+        val basePlan = DefaultWeeklyPlanFixture.create()
+        val request = PlanAdaptationRequest(userConstraint = "right elbow hurts", currentPlan = basePlan)
+        assertEquals(
+            request,
+            json.decodeFromString(
+                PlanAdaptationRequest.serializer(),
+                json.encodeToString(PlanAdaptationRequest.serializer(), request),
+            ),
+        )
+
+        val telemetry = AiTelemetryRecord("req_2", 320L, 1450L, 500, 210, 0.0011, 1)
+        val diff =
+            PlanAdaptationDiff(
+                summary = "Swapped pull-ups for straight-arm pulldown.",
+                detectedConstraints = listOf("elbow_pain"),
+                substitutions = emptyList(),
+                updatedPlan = basePlan,
+            )
+        val response = PlanAdaptationResponse(diff = diff, telemetry = telemetry)
+        assertEquals(
+            response,
+            json.decodeFromString(
+                PlanAdaptationResponse.serializer(),
+                json.encodeToString(PlanAdaptationResponse.serializer(), response),
+            ),
+        )
+
+        val streamEvents: List<AdaptationStreamEvent> =
+            listOf(
+                AdaptationStreamEvent.Status(stage = "tool_call", message = "Filtering exercise catalog"),
+                AdaptationStreamEvent.RationaleChunk(text = "Avoiding elbow flexion stress..."),
+                AdaptationStreamEvent.Completed(diff = diff, telemetry = telemetry),
+                AdaptationStreamEvent.Failed(
+                    error =
+                        AdaptationErrorPayload(
+                            code = AdaptationErrorCode.UPSTREAM_TIMEOUT,
+                            message = "Model timed out after 30s",
+                            retryable = true,
+                        ),
+                ),
+            )
+        streamEvents.forEach { event ->
+            val encoded = json.encodeToString(AdaptationStreamEvent.serializer(), event)
+            assertEquals(event, json.decodeFromString(AdaptationStreamEvent.serializer(), encoded))
+        }
     }
 
     private companion object {
