@@ -1,0 +1,161 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      run_prompt_evals:
+        description: "Run live Gemini Prompt Evals (requires GEMINI_API_KEY repo secret)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-jvm-android:
+    name: Lint, Shared JVM, Server & Android Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+
+      - name: Run ktlint and Detekt
+        run: ./gradlew ktlintCheck detekt --stacktrace
+
+      - name: Run Shared JVM & Server unit tests (offline-safe)
+        run: ./gradlew :shared:jvmTest :server:test --stacktrace
+
+      - name: Assemble Android Debug APK
+        run: ./gradlew :androidApp:assembleDebug --stacktrace
+
+  verify-ios:
+    name: iOS Framework, Tests & Xcode Build
+    runs-on: macos-26
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+
+      - name: Select Xcode & Boot iPhone Simulator
+        id: simulator
+        run: |
+          if [[ -d "/Applications/Xcode_26.4.app/Contents/Developer" ]]; then
+            export DEVELOPER_DIR="/Applications/Xcode_26.4.app/Contents/Developer"
+            printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+
+          sdk_version="$(xcrun --sdk iphonesimulator --show-sdk-version)"
+          runtime="com.apple.CoreSimulator.SimRuntime.iOS-${sdk_version//./-}"
+          device_id="$(
+            xcrun simctl list --json devices available |
+              jq -r --arg runtime "$runtime" '
+                [
+                  .devices | to_entries[]
+                  | select(.key == $runtime or (.key | startswith($runtime + "-")))
+                  | .value[]
+                  | select(.isAvailable and (.name | startswith("iPhone ")))
+                ]
+                | sort_by(.state != "Booted", .name)
+                | .[0].udid // empty
+              '
+          )"
+
+          if [[ -z "$device_id" ]]; then
+            printf '::error::No available iPhone simulator for iOS SDK %s.\n' "$sdk_version"
+            xcrun simctl list devices available
+            exit 1
+          fi
+
+          xcrun simctl bootstatus "$device_id" -b
+          printf 'device_id=%s\n' "$device_id" >> "$GITHUB_OUTPUT"
+
+      - name: Link iOS Framework (Compose + SKIE) & Run Shared iOS Tests
+        env:
+          SIMULATOR_ID: ${{ steps.simulator.outputs.device_id }}
+        run: >-
+          ./gradlew
+          :composeApp:linkDebugFrameworkIosSimulatorArm64
+          :shared:iosSimulatorArm64Test --device "$SIMULATOR_ID"
+          --stacktrace
+
+      - name: Build iOS App (SPM, No Code Signing)
+        env:
+          SIMULATOR_ID: ${{ steps.simulator.outputs.device_id }}
+        run: >-
+          xcodebuild build
+          -project iosApp/iosApp.xcodeproj
+          -scheme iosApp
+          -configuration Debug
+          -destination "id=$SIMULATOR_ID"
+          CODE_SIGNING_ALLOWED=NO
+
+  prompt-evals:
+    name: Live Gemini Prompt Evals
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_prompt_evals == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+
+      - name: Run Live Prompt Evals & Print Telemetry Summary
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [[ -z "$GEMINI_API_KEY" ]]; then
+            printf '::error::GEMINI_API_KEY repository secret is not configured.\n'
+            exit 1
+          fi
+          ./gradlew :server:test -PrunPromptEvals=true --stacktrace

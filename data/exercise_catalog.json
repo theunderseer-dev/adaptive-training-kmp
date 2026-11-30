@@ -1,0 +1,290 @@
+[
+  {
+    "id": "barbell_bench_press",
+    "name": "Barbell Bench Press",
+    "targetMuscles": ["pectorals", "anterior_deltoids", "triceps"],
+    "movementPattern": "horizontal_push",
+    "jointStress": ["elbow_extension", "shoulder_horizontal_adduction", "wrist_extension"],
+    "contraindications": ["elbow_pain", "shoulder_impingement", "wrist_pain"]
+  },
+  {
+    "id": "dumbbell_floor_press",
+    "name": "Dumbbell Floor Press",
+    "targetMuscles": ["pectorals", "triceps", "anterior_deltoids"],
+    "movementPattern": "horizontal_push",
+    "jointStress": ["elbow_extension", "shoulder_horizontal_adduction"],
+    "contraindications": ["elbow_pain"]
+  },
+  {
+    "id": "standard_pushup",
+    "name": "Standard Push-Up",
+    "targetMuscles": ["pectorals", "triceps", "core"],
+    "movementPattern": "horizontal_push",
+    "jointStress": ["wrist_extension", "elbow_extension", "shoulder_horizontal_adduction"],
+    "contraindications": ["wrist_pain", "elbow_pain"]
+  },
+  {
+    "id": "pushup_on_parallettes",
+    "name": "Neutral-Grip Parallette Push-Up",
+    "targetMuscles": ["pectorals", "triceps", "core"],
+    "movementPattern": "horizontal_push",
+    "jointStress": ["elbow_extension", "shoulder_horizontal_adduction"],
+    "contraindications": ["elbow_pain"]
+  },
+  {
+    "id": "pec_deck_machine_fly",
+    "name": "Pec Deck Machine Fly",
+    "targetMuscles": ["pectorals", "anterior_deltoids"],
+    "movementPattern": "horizontal_push",
+    "jointStress": ["shoulder_horizontal_adduction"],
+    "contraindications": []
+  },
+  {
+    "id": "standing_barbell_overhead_press",
+    "name": "Standing Barbell Overhead Press",
+    "targetMuscles": ["deltoids", "triceps", "upper_pectorals"],
+    "movementPattern": "vertical_push",
+    "jointStress": ["shoulder_flexion", "elbow_extension", "lumbar_compression"],
+    "contraindications": ["shoulder_impingement", "lower_back_strain", "elbow_pain"]
+  },
+  {
+    "id": "seated_dumbbell_shoulder_press",
+    "name": "Seated Dumbbell Shoulder Press",
+    "targetMuscles": ["deltoids", "triceps"],
+    "movementPattern": "vertical_push",
+    "jointStress": ["shoulder_flexion", "elbow_extension"],
+    "contraindications": ["shoulder_impingement", "elbow_pain"]
+  },
+  {
+    "id": "landmine_half_kneeling_press",
+    "name": "Half-Kneeling Landmine Press",
+    "targetMuscles": ["anterior_deltoids", "triceps", "serratus_anterior"],
+    "movementPattern": "vertical_push",
+    "jointStress": ["shoulder_flexion", "elbow_extension", "knee_pressure"],
+    "contraindications": ["elbow_pain", "knee_pain"]
+  },
+  {
+    "id": "dumbbell_lateral_raise",
+    "name": "Dumbbell Lateral Raise",
+    "targetMuscles": ["lateral_deltoids"],
+    "movementPattern": "vertical_push",
+    "jointStress": ["shoulder_abduction", "elbow_isometric", "grip_load"],
+    "contraindications": ["shoulder_impingement", "elbow_pain"]
+  },
+  {
+    "id": "cable_lateral_raise_cuff",
+    "name": "Forearm-Cuff Cable Lateral Raise",
+    "targetMuscles": ["lateral_deltoids"],
+    "movementPattern": "vertical_push",
+    "jointStress": ["shoulder_abduction"],
+    "contraindications": ["shoulder_impingement"]
+  },
+  {
+    "id": "scapular_wall_slides",
+    "name": "Scapular Wall Slides",
+    "targetMuscles": ["deltoids", "serratus_anterior", "lower_trapezius"],
+    "movementPattern": "vertical_push",
+    "jointStress": ["scapular_upward_rotation"],
+    "contraindications": []
+  },
+  {
+    "id": "bent_over_barbell_row",
+    "name": "Bent-Over Barbell Row",
+    "targetMuscles": ["latissimus_dorsi", "rhomboids", "biceps"],
+    "movementPattern": "horizontal_pull",
+    "jointStress": ["elbow_flexion", "lumbar_shear", "grip_load"],
+    "contraindications": ["lower_back_strain", "elbow_pain", "wrist_pain"]
+  },
+  {
+    "id": "chest_supported_dumbbell_row",
+    "name": "Chest-Supported Dumbbell Row",
+    "targetMuscles": ["rhomboids", "mid_trapezius", "latissimus_dorsi", "biceps"],
+    "movementPattern": "horizontal_pull",
+    "jointStress": ["elbow_flexion", "grip_load"],
+    "contraindications": ["elbow_pain", "wrist_pain"]
+  },
+  {
+    "id": "seated_cable_row",
+    "name": "Seated Cable Row",
+    "targetMuscles": ["latissimus_dorsi", "rhomboids", "biceps"],
+    "movementPattern": "horizontal_pull",
+    "jointStress": ["elbow_flexion", "grip_load"],
+    "contraindications": ["elbow_pain", "wrist_pain"]
+  },
+  {
+    "id": "band_pull_apart",
+    "name": "Resistance Band Pull-Apart",
+    "targetMuscles": ["posterior_deltoids", "rhomboids", "mid_trapezius"],
+    "movementPattern": "horizontal_pull",
+    "jointStress": ["shoulder_horizontal_abduction"],
+    "contraindications": []
+  },
+  {
+    "id": "prone_y_t_w_raises",
+    "name": "Prone Y-T-W Raises",
+    "targetMuscles": ["posterior_deltoids", "lower_trapezius", "rhomboids"],
+    "movementPattern": "horizontal_pull",
+    "jointStress": ["scapular_retraction"],
+    "contraindications": []
+  },
+  {
+    "id": "pull_up",
+    "name": "Pull-Up",
+    "targetMuscles": ["latissimus_dorsi", "biceps", "upper_back"],
+    "movementPattern": "vertical_pull",
+    "jointStress": ["elbow_flexion", "shoulder_adduction", "grip_load"],
+    "contraindications": ["elbow_pain", "shoulder_impingement", "wrist_pain"]
+  },
+  {
+    "id": "lat_pulldown_neutral_grip",
+    "name": "Neutral-Grip Lat Pulldown",
+    "targetMuscles": ["latissimus_dorsi", "biceps"],
+    "movementPattern": "vertical_pull",
+    "jointStress": ["elbow_flexion", "shoulder_adduction"],
+    "contraindications": ["elbow_pain"]
+  },
+  {
+    "id": "straight_arm_cable_pulldown",
+    "name": "Straight-Arm Cable Pulldown",
+    "targetMuscles": ["latissimus_dorsi", "teres_major", "core"],
+    "movementPattern": "vertical_pull",
+    "jointStress": ["shoulder_extension"],
+    "contraindications": []
+  },
+  {
+    "id": "scapular_pull_ups",
+    "name": "Scapular Pull-Ups",
+    "targetMuscles": ["lower_trapezius", "latissimus_dorsi"],
+    "movementPattern": "vertical_pull",
+    "jointStress": ["scapular_depression", "grip_load"],
+    "contraindications": ["wrist_pain"]
+  },
+  {
+    "id": "barbell_back_squat",
+    "name": "Barbell Back Squat",
+    "targetMuscles": ["quadriceps", "glutes", "core"],
+    "movementPattern": "lower_push",
+    "jointStress": ["knee_flexion", "lumbar_compression", "hip_flexion"],
+    "contraindications": ["knee_pain", "lower_back_strain", "shoulder_impingement"]
+  },
+  {
+    "id": "goblet_squat",
+    "name": "Goblet Squat",
+    "targetMuscles": ["quadriceps", "glutes", "core"],
+    "movementPattern": "lower_push",
+    "jointStress": ["knee_flexion", "elbow_flexion", "wrist_extension"],
+    "contraindications": ["knee_pain", "elbow_pain", "wrist_pain"]
+  },
+  {
+    "id": "bulgarian_split_squat",
+    "name": "Bulgarian Split Squat",
+    "targetMuscles": ["quadriceps", "glutes"],
+    "movementPattern": "lower_push",
+    "jointStress": ["knee_flexion", "hip_flexion"],
+    "contraindications": ["knee_pain"]
+  },
+  {
+    "id": "wall_sit_isometric",
+    "name": "Isometric Wall Sit",
+    "targetMuscles": ["quadriceps", "glutes"],
+    "movementPattern": "lower_push",
+    "jointStress": ["knee_isometric"],
+    "contraindications": []
+  },
+  {
+    "id": "step_up_low_box",
+    "name": "Low-Box Step-Up",
+    "targetMuscles": ["quadriceps", "glutes"],
+    "movementPattern": "lower_push",
+    "jointStress": ["hip_extension", "mild_knee_flexion"],
+    "contraindications": []
+  },
+  {
+    "id": "conventional_deadlift",
+    "name": "Conventional Barbell Deadlift",
+    "targetMuscles": ["hamstrings", "glutes", "erector_spinae"],
+    "movementPattern": "hinge",
+    "jointStress": ["lumbar_shear", "hip_extension", "grip_load"],
+    "contraindications": ["lower_back_strain", "wrist_pain", "elbow_pain"]
+  },
+  {
+    "id": "romanian_deadlift_dumbbell",
+    "name": "Dumbbell Romanian Deadlift",
+    "targetMuscles": ["hamstrings", "glutes", "erector_spinae"],
+    "movementPattern": "hinge",
+    "jointStress": ["lumbar_shear", "hip_extension", "grip_load"],
+    "contraindications": ["lower_back_strain", "wrist_pain"]
+  },
+  {
+    "id": "glute_bridge_floor",
+    "name": "Floor Glute Bridge",
+    "targetMuscles": ["glutes", "hamstrings"],
+    "movementPattern": "hinge",
+    "jointStress": ["hip_extension"],
+    "contraindications": []
+  },
+  {
+    "id": "single_leg_glute_bridge",
+    "name": "Single-Leg Glute Bridge",
+    "targetMuscles": ["glutes", "hamstrings", "core"],
+    "movementPattern": "hinge",
+    "jointStress": ["hip_extension"],
+    "contraindications": []
+  },
+  {
+    "id": "cable_pull_through",
+    "name": "Cable Pull-Through",
+    "targetMuscles": ["glutes", "hamstrings"],
+    "movementPattern": "hinge",
+    "jointStress": ["hip_extension"],
+    "contraindications": []
+  },
+  {
+    "id": "forearm_plank",
+    "name": "Forearm Plank",
+    "targetMuscles": ["rectus_abdominis", "transverse_abdominis", "shoulders"],
+    "movementPattern": "core",
+    "jointStress": ["lumbar_isometric", "shoulder_stability"],
+    "contraindications": ["shoulder_impingement"]
+  },
+  {
+    "id": "dead_bug",
+    "name": "Dead Bug",
+    "targetMuscles": ["transverse_abdominis", "rectus_abdominis"],
+    "movementPattern": "core",
+    "jointStress": ["core_anti_extension"],
+    "contraindications": []
+  },
+  {
+    "id": "bird_dog",
+    "name": "Bird-Dog",
+    "targetMuscles": ["transverse_abdominis", "erector_spinae", "glutes"],
+    "movementPattern": "core",
+    "jointStress": ["core_anti_rotation", "wrist_extension", "knee_pressure"],
+    "contraindications": ["wrist_pain", "knee_pain"]
+  },
+  {
+    "id": "pallof_press_band",
+    "name": "Standing Band Pallof Press",
+    "targetMuscles": ["obliques", "transverse_abdominis"],
+    "movementPattern": "core",
+    "jointStress": ["core_anti_rotation"],
+    "contraindications": []
+  },
+  {
+    "id": "thoracic_open_book",
+    "name": "Side-Lying Thoracic Open Book",
+    "targetMuscles": ["thoracic_spine", "pectorals"],
+    "movementPattern": "mobility",
+    "jointStress": ["thoracic_rotation"],
+    "contraindications": []
+  },
+  {
+    "id": "supine_hamstring_nerve_glide",
+    "name": "Supine Hamstring Mobility Glide",
+    "targetMuscles": ["hamstrings", "hip_flexors"],
+    "movementPattern": "mobility",
+    "jointStress": ["hip_flexion"],
+    "contraindications": []
+  }
+]

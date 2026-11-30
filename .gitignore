@@ -1,0 +1,58 @@
+# --- Secrets, Keys & Local Config (CRITICAL) ---
+.env
+.env.*
+!.env.example
+secrets.properties
+*.local.xcconfig
+*.keystore
+*.jks
+*.p12
+*.mobileprovision
+*.pem
+*.key
+
+# --- On-Device AI Model Weights (Never commit large binaries) ---
+*.litertlm
+*.task
+*.tflite
+*.gguf
+
+# --- Gradle, Kotlin & Android ---
+.gradle/
+.kotlin/
+**/build/
+!**/src/**/build/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.hprof
+hs_err_pid*
+
+# --- Xcode, iOS & Swift Package Manager ---
+DerivedData/
+.swiftpm/
+xcuserdata/
+*.xcuserstate
+*.moved-aside
+*.xccheckout
+*.xcscmblueprint
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.xcodeproj/*
+!*.xcodeproj/project.pbxproj
+!*.xcodeproj/xcshareddata/
+!*.xcodeproj/project.xcworkspace/
+!*.xcworkspace/contents.xcworkspacedata
+**/xcshareddata/WorkspaceSettings.xcsettings
+
+# --- IDEs & OS ---
+.idea/
+*.iml
+.DS_Store
+*.log
