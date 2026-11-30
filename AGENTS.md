@@ -78,3 +78,11 @@ Follow official Android Developers Coroutines and Apple Swift Concurrency best p
 * Before editing, inspect the target module and verify the active task's Definition of Done (DoD) in `docs/PLAN.md`.
 * Keep platform-specific code isolated in `androidMain`, `iosMain`, `:androidApp`, or `iosApp/`; business logic, domain validation, and MVI ViewModels belong in `:shared` (`commonMain`).
 * Every new or modified `@Serializable` domain model or MVI state transition must include unit tests in `:shared` (`commonTest`).
+
+## 7. Git & PR Workflow
+
+* **Branch Naming:** Name branches strictly by feature or intent (`feat/<feature-slug>`, `fix/<issue-slug>`, `chore/<slug>`). Never include task numbers (`task-1-...`).
+* **Post-Push PR Description:** Immediately after pushing a branch to `origin` ahead of opening a PR, output a copy-pasteable PR title (Conventional Commits) and description in chat using **`Summary` -> `Changes` -> `Verification`** (plus **`Screenshots / Demo`** only when UI changes visually):
+  * **`Summary`:** 2–3 sentences explaining *why* the change exists and the architectural context/ADRs involved.
+  * **`Changes`:** Group by capability/module and highlight non-obvious engineering decisions or trade-offs rather than restating file diffs line-by-line.
+  * **`Verification`:** List concrete automated test scenarios, invariants, and local/device targets verified—never write tautological filler (e.g., "0 issues", "passes cleanly") and never include an `Out of Scope` section.
