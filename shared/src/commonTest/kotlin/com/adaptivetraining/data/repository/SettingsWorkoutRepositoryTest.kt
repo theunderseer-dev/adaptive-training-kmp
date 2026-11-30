@@ -1,0 +1,168 @@
+package com.adaptivetraining.data.repository
+
+import app.cash.turbine.test
+import com.adaptivetraining.data.catalog.BundledCatalogDataSource
+import com.adaptivetraining.domain.ai.RuleBasedLocalAssessmentEngine
+import com.adaptivetraining.domain.fixture.DefaultWeeklyPlanFixture
+import com.adaptivetraining.domain.model.CheckInEntry
+import com.adaptivetraining.domain.model.ReadinessLevel
+import com.adaptivetraining.domain.model.WeeklyPlan
+import com.adaptivetraining.domain.model.WorkoutDay
+import com.adaptivetraining.domain.model.WorkoutItem
+import com.adaptivetraining.testutil.TestDispatcherProvider
+import com.russhwolf.settings.MapSettings
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class SettingsWorkoutRepositoryTest {
+    @Test
+    fun activePlanRoundTripsAcrossRepositoryInstancesBackedByMapSettings() =
+        runTest {
+            val sharedSettings = MapSettings()
+            val dispatchers = TestDispatcherProvider(UnconfinedTestDispatcher(testScheduler))
+            val catalogSource = BundledCatalogDataSource(dispatchers)
+
+            val firstRepo =
+                SettingsWorkoutRepository(
+                    settings = sharedSettings,
+                    catalogDataSource = catalogSource,
+                    dispatchers = dispatchers,
+                )
+
+            assertEquals(DefaultWeeklyPlanFixture.create(), firstRepo.getActivePlan())
+
+            val adaptedPlan =
+                WeeklyPlan(
+                    id = "adapted_week_1",
+                    weekLabel = "Week 1 · Knee-Safe Lower Body",
+                    days =
+                        listOf(
+                            WorkoutDay(
+                                dayOfWeek = "Tuesday",
+                                title = "Lower Hinge & Isometric",
+                                items =
+                                    listOf(
+                                        WorkoutItem(exerciseId = "wall_sit_isometric", sets = 3, reps = "45s"),
+                                        WorkoutItem(exerciseId = "glute_bridge_floor", sets = 3, reps = "12"),
+                                    ),
+                            ),
+                        ),
+                )
+
+            firstRepo.saveActivePlan(adaptedPlan)
+
+            val restartedRepo =
+                SettingsWorkoutRepository(
+                    settings = sharedSettings,
+                    catalogDataSource = catalogSource,
+                    dispatchers = dispatchers,
+                )
+            assertEquals(adaptedPlan, restartedRepo.getActivePlan())
+        }
+
+    @Test
+    fun observeActivePlanStreamsInitialAdaptedAndResetPlansDeterministically() =
+        runTest {
+            val settings = MapSettings()
+            val dispatchers = TestDispatcherProvider(UnconfinedTestDispatcher(testScheduler))
+            val repository =
+                SettingsWorkoutRepository(
+                    settings = settings,
+                    catalogDataSource = BundledCatalogDataSource(dispatchers),
+                    dispatchers = dispatchers,
+                )
+
+            val adaptedPlan =
+                DefaultWeeklyPlanFixture.create().copy(
+                    id = "adapted_wrist_safe",
+                    weekLabel = "Week 1 · Wrist-Safe Adaptation",
+                )
+
+            repository.observeActivePlan().test {
+                assertEquals(DefaultWeeklyPlanFixture.DEFAULT_PLAN_ID, awaitItem().id)
+
+                repository.saveActivePlan(adaptedPlan)
+                assertEquals("adapted_wrist_safe", awaitItem().id)
+
+                repository.resetToDefaultPlan()
+                assertEquals(DefaultWeeklyPlanFixture.DEFAULT_PLAN_ID, awaitItem().id)
+
+                cancelAndIgnoreRemainingEvents()
+            }
+        }
+
+    @Test
+    fun checkInHistoryAndLocalAssessmentRoundTripThroughMapSettings() =
+        runTest {
+            val sharedSettings = MapSettings()
+            val dispatchers = TestDispatcherProvider(UnconfinedTestDispatcher(testScheduler))
+            val engine = RuleBasedLocalAssessmentEngine(dispatchers)
+
+            val assessment =
+                engine.assess(
+                    painScore = 7,
+                    fatigueScore = 5,
+                    note = "Sharp right elbow pain during pull-ups",
+                )
+            assertEquals(ReadinessLevel.LOW, assessment.readinessLevel)
+            assertTrue(assessment.recommendCloudAdaptation)
+
+            val firstRepo =
+                SettingsWorkoutRepository(
+                    settings = sharedSettings,
+                    catalogDataSource = BundledCatalogDataSource(dispatchers),
+                    dispatchers = dispatchers,
+                )
+            val entry =
+                CheckInEntry(
+                    id = "checkin_1",
+                    recordedAtEpochMs = 1_764_510_000_000L,
+                    painScore = 7,
+                    fatigueScore = 5,
+                    note = "Sharp right elbow pain during pull-ups",
+                    assessment = assessment,
+                )
+            firstRepo.recordCheckIn(entry)
+
+            val restartedRepo =
+                SettingsWorkoutRepository(
+                    settings = sharedSettings,
+                    catalogDataSource = BundledCatalogDataSource(dispatchers),
+                    dispatchers = dispatchers,
+                )
+            val history = restartedRepo.getCheckInHistory()
+            assertEquals(listOf(entry), history)
+        }
+
+    @Test
+    fun findSafeAlternativesFiltersByMovementPatternAndExcludedContraindications() =
+        runTest {
+            val dispatchers = TestDispatcherProvider(UnconfinedTestDispatcher(testScheduler))
+            val repository =
+                SettingsWorkoutRepository(
+                    settings = MapSettings(),
+                    catalogDataSource = BundledCatalogDataSource(dispatchers),
+                    dispatchers = dispatchers,
+                )
+
+            val alternatives =
+                repository.findSafeAlternatives(
+                    excludedContraindications = setOf("elbow_pain", "wrist_pain"),
+                    targetPattern = "horizontal_push",
+                )
+
+            assertTrue(alternatives.isNotEmpty())
+            assertTrue(alternatives.all { it.movementPattern == "horizontal_push" })
+            assertTrue(
+                alternatives.all { exercise ->
+                    exercise.contraindications.none { it in setOf("elbow_pain", "wrist_pain") }
+                },
+            )
+            assertTrue(alternatives.any { it.id == "pec_deck_machine_fly" })
+        }
+}
