@@ -33,7 +33,16 @@ tasks.test {
 }
 
 dependencies {
-    implementation(projects.shared)
+    implementation(projects.shared) {
+        exclude(group = "androidx.lifecycle")
+        exclude(group = "androidx.savedstate")
+        exclude(group = "io.insert-koin", module = "koin-core-viewmodel")
+        exclude(group = "io.insert-koin", module = "koin-core-viewmodel-jvm")
+        exclude(group = "org.jetbrains.androidx.lifecycle")
+        exclude(group = "org.jetbrains.androidx.savedstate")
+    }
+    implementation(libs.koog.agents)
+    implementation(libs.koog.google.client)
     implementation(libs.ktor.server.core)
     implementation(libs.ktor.server.netty)
     implementation(libs.ktor.server.content.negotiation)

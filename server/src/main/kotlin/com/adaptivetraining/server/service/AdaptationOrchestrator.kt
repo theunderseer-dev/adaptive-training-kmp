@@ -1,0 +1,342 @@
+package com.adaptivetraining.server.service
+
+import ai.koog.agents.core.agent.exception.AIAgentException
+import ai.koog.prompt.executor.clients.LLMClientException
+import com.adaptivetraining.data.catalog.CatalogDataSource
+import com.adaptivetraining.domain.fixture.DefaultWeeklyPlanFixture
+import com.adaptivetraining.domain.model.AdaptationErrorCode
+import com.adaptivetraining.domain.model.AdaptationErrorPayload
+import com.adaptivetraining.domain.model.AdaptationStreamEvent
+import com.adaptivetraining.domain.model.Exercise
+import com.adaptivetraining.domain.model.PlanAdaptationRequest
+import com.adaptivetraining.domain.model.WeeklyPlan
+import com.adaptivetraining.domain.validation.PlanValidationResult
+import com.adaptivetraining.domain.validation.PlanValidator
+import com.adaptivetraining.server.ai.AdaptationGenerationInput
+import com.adaptivetraining.server.ai.AdaptationModelRunner
+import com.adaptivetraining.server.ai.MissingGeminiApiKeyException
+import com.adaptivetraining.server.ai.ModelGenerationOutput
+import com.adaptivetraining.server.telemetry.AiTelemetryLogger
+import com.adaptivetraining.server.telemetry.AiTelemetrySample
+import com.adaptivetraining.util.DispatcherProvider
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
+import java.io.IOException
+import java.util.UUID
+
+class AdaptationOrchestrator(
+    private val catalogDataSource: CatalogDataSource,
+    private val planValidator: PlanValidator,
+    private val modelRunner: AdaptationModelRunner,
+    private val telemetryLogger: AiTelemetryLogger,
+    private val dispatchers: DispatcherProvider,
+    private val requestTimeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS,
+) {
+    private val catalogMutex = Mutex()
+    private var cachedCatalog: List<Exercise>? = null
+
+    fun adaptPlanStream(request: PlanAdaptationRequest): Flow<AdaptationStreamEvent> =
+        channelFlow {
+            val normalizedConstraint = request.userConstraint.trim()
+            if (normalizedConstraint.isEmpty()) {
+                send(
+                    AdaptationStreamEvent.Failed(
+                        AdaptationErrorPayload(
+                            code = AdaptationErrorCode.INVALID_REQUEST,
+                            message = "userConstraint must not be blank.",
+                            retryable = false,
+                        ),
+                    ),
+                )
+                return@channelFlow
+            }
+
+            runGuardedAdaptation(
+                normalizedConstraint = normalizedConstraint,
+                requestedPlan = request.currentPlan,
+                emitEvent = { event -> send(event) },
+            )
+        }
+
+    private suspend fun runGuardedAdaptation(
+        normalizedConstraint: String,
+        requestedPlan: WeeklyPlan?,
+        emitEvent: suspend (AdaptationStreamEvent) -> Unit,
+    ) {
+        val requestId = "adapt_${UUID.randomUUID()}"
+        val startedAtNanos = System.nanoTime()
+
+        try {
+            val catalog = loadCatalog()
+            val basePlan = requestedPlan ?: DefaultWeeklyPlanFixture.create()
+            emitEvent(
+                AdaptationStreamEvent.Status(
+                    stage = "analyzing",
+                    message = "Analyzing biomechanical constraints against 36-exercise catalog...",
+                ),
+            )
+
+            val generationInput =
+                AdaptationGenerationInput(
+                    userConstraint = normalizedConstraint,
+                    activePlan = basePlan,
+                    catalog = catalog,
+                )
+
+            val outcome =
+                withTimeout(requestTimeoutMs) {
+                    executeWithBoundedValidationRetry(
+                        baseInput = generationInput,
+                        emitEvent = emitEvent,
+                    )
+                }
+
+            emitFinalOutcome(
+                requestId = requestId,
+                startedAtNanos = startedAtNanos,
+                outcome = outcome,
+                emitEvent = emitEvent,
+            )
+        } catch (missingKey: MissingGeminiApiKeyException) {
+            emitEvent(missingKey.toFailedEvent())
+        } catch (_: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            emitEvent(timeoutFailedEvent())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (upstream: LLMClientException) {
+            emitEvent(upstreamFailedEvent(upstream))
+        } catch (agentError: AIAgentException) {
+            emitEvent(upstreamFailedEvent(agentError))
+        } catch (ioError: IOException) {
+            emitEvent(upstreamFailedEvent(ioError))
+        } catch (serializationError: SerializationException) {
+            emitEvent(upstreamFailedEvent(serializationError))
+        } catch (stateError: IllegalStateException) {
+            emitEvent(upstreamFailedEvent(stateError))
+        }
+    }
+
+    private suspend fun executeWithBoundedValidationRetry(
+        baseInput: AdaptationGenerationInput,
+        emitEvent: suspend (AdaptationStreamEvent) -> Unit,
+    ): ValidatedAttemptOutcome {
+        val initialOutput =
+            modelRunner.generateAdaptation(
+                input = baseInput,
+                onProgress = emitEvent,
+            )
+
+        emitEvent(
+            AdaptationStreamEvent.Status(
+                stage = "validating",
+                message = "Verifying generated exerciseIds and contraindications...",
+            ),
+        )
+
+        return when (
+            val initialValidation =
+                planValidator.validateAdaptationDiff(
+                    initialOutput.diff,
+                    baseInput.catalog,
+                )
+        ) {
+            PlanValidationResult.Valid ->
+                ValidatedAttemptOutcome.Success(
+                    output = initialOutput,
+                    validationRetries = 0,
+                )
+
+            is PlanValidationResult.Invalid ->
+                executeRetryAttempt(
+                    baseInput = baseInput,
+                    initialOutput = initialOutput,
+                    errorReport = initialValidation.formatErrorReport(),
+                    emitEvent = emitEvent,
+                )
+        }
+    }
+
+    private suspend fun executeRetryAttempt(
+        baseInput: AdaptationGenerationInput,
+        initialOutput: ModelGenerationOutput,
+        errorReport: String,
+        emitEvent: suspend (AdaptationStreamEvent) -> Unit,
+    ): ValidatedAttemptOutcome {
+        emitEvent(
+            AdaptationStreamEvent.Status(
+                stage = "retrying",
+                message = "Validation caught unsafe/unknown IDs; running self-correction retry (1/$MAX_RETRIES)...",
+            ),
+        )
+
+        val retryOutput =
+            modelRunner.generateAdaptation(
+                input = baseInput.copy(validationFeedback = errorReport),
+                onProgress = emitEvent,
+            )
+
+        val retryValidation = planValidator.validateAdaptationDiff(retryOutput.diff, baseInput.catalog)
+        val combinedPromptTokens = initialOutput.promptTokens + retryOutput.promptTokens
+        val combinedCompletionTokens = initialOutput.completionTokens + retryOutput.completionTokens
+        val earliestTtft = initialOutput.firstActivityLatencyMs ?: retryOutput.firstActivityLatencyMs
+
+        return when (retryValidation) {
+            PlanValidationResult.Valid ->
+                ValidatedAttemptOutcome.Success(
+                    output =
+                        ModelGenerationOutput(
+                            diff = retryOutput.diff,
+                            promptTokens = combinedPromptTokens,
+                            completionTokens = combinedCompletionTokens,
+                            firstActivityLatencyMs = earliestTtft,
+                        ),
+                    validationRetries = MAX_RETRIES,
+                )
+
+            is PlanValidationResult.Invalid ->
+                ValidatedAttemptOutcome.ValidationExhausted(
+                    finalErrorReport = retryValidation.formatErrorReport(),
+                    promptTokens = combinedPromptTokens,
+                    completionTokens = combinedCompletionTokens,
+                    firstActivityLatencyMs = earliestTtft,
+                )
+        }
+    }
+
+    private suspend fun emitFinalOutcome(
+        requestId: String,
+        startedAtNanos: Long,
+        outcome: ValidatedAttemptOutcome,
+        emitEvent: suspend (AdaptationStreamEvent) -> Unit,
+    ) {
+        val totalLatencyMs = ((System.nanoTime() - startedAtNanos) / NANOS_PER_MILLI).coerceAtLeast(1L)
+        when (outcome) {
+            is ValidatedAttemptOutcome.Success -> {
+                val ttftMs = outcome.output.firstActivityLatencyMs ?: totalLatencyMs
+                val telemetry =
+                    telemetryLogger.record(
+                        AiTelemetrySample(
+                            requestId = requestId,
+                            ttftMs = ttftMs,
+                            totalLatencyMs = totalLatencyMs,
+                            promptTokens = outcome.output.promptTokens,
+                            completionTokens = outcome.output.completionTokens,
+                            validationRetries = outcome.validationRetries,
+                        ),
+                    )
+                emitEvent(AdaptationStreamEvent.RationaleChunk(text = outcome.output.diff.summary))
+                emitEvent(
+                    AdaptationStreamEvent.Completed(
+                        diff = outcome.output.diff,
+                        telemetry = telemetry,
+                    ),
+                )
+            }
+
+            is ValidatedAttemptOutcome.ValidationExhausted -> {
+                val ttftMs = outcome.firstActivityLatencyMs ?: totalLatencyMs
+                telemetryLogger.record(
+                    AiTelemetrySample(
+                        requestId = requestId,
+                        ttftMs = ttftMs,
+                        totalLatencyMs = totalLatencyMs,
+                        promptTokens = outcome.promptTokens,
+                        completionTokens = outcome.completionTokens,
+                        validationRetries = MAX_RETRIES,
+                    ),
+                )
+                emitEvent(
+                    AdaptationStreamEvent.Failed(
+                        AdaptationErrorPayload(
+                            code = AdaptationErrorCode.VALIDATION_EXHAUSTED,
+                            message =
+                                "Generated plan failed safety validation after bounded retry:\n" +
+                                    outcome.finalErrorReport,
+                            retryable = true,
+                        ),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun MissingGeminiApiKeyException.toFailedEvent(): AdaptationStreamEvent.Failed =
+        AdaptationStreamEvent.Failed(
+            AdaptationErrorPayload(
+                code = AdaptationErrorCode.MISSING_API_KEY,
+                message = message ?: "GEMINI_API_KEY is not configured.",
+                retryable = false,
+            ),
+        )
+
+    private fun timeoutFailedEvent(): AdaptationStreamEvent.Failed =
+        AdaptationStreamEvent.Failed(
+            AdaptationErrorPayload(
+                code = AdaptationErrorCode.UPSTREAM_TIMEOUT,
+                message = "Cloud AI adaptation timed out after ${requestTimeoutMs}ms.",
+                retryable = true,
+            ),
+        )
+
+    private fun upstreamFailedEvent(cause: Throwable): AdaptationStreamEvent.Failed =
+        AdaptationStreamEvent.Failed(
+            AdaptationErrorPayload(
+                code = AdaptationErrorCode.UPSTREAM_UNAVAILABLE,
+                message =
+                    "Cloud AI service is temporarily unavailable: " +
+                        (cause.message ?: cause::class.simpleName.orEmpty()),
+                retryable = true,
+            ),
+        )
+
+    private suspend fun loadCatalog(): List<Exercise> {
+        cachedCatalog?.let { return it }
+        return catalogMutex.withLock {
+            cachedCatalog?.let { return@withLock it }
+            val rawJson = catalogDataSource.loadRawCatalogJson()
+            val parsed =
+                withContext(dispatchers.default) {
+                    OrchestratorJson.decodeFromString(ListSerializer(Exercise.serializer()), rawJson)
+                }
+            cachedCatalog = parsed
+            parsed
+        }
+    }
+
+    private sealed interface ValidatedAttemptOutcome {
+        data class Success(
+            val output: ModelGenerationOutput,
+            val validationRetries: Int,
+        ) : ValidatedAttemptOutcome
+
+        data class ValidationExhausted(
+            val finalErrorReport: String,
+            val promptTokens: Int,
+            val completionTokens: Int,
+            val firstActivityLatencyMs: Long?,
+        ) : ValidatedAttemptOutcome
+    }
+
+    companion object {
+        const val DEFAULT_REQUEST_TIMEOUT_MS = 45_000L
+        const val MAX_RETRIES = 1
+        private const val NANOS_PER_MILLI = 1_000_000L
+        private val OrchestratorJson =
+            Json {
+                ignoreUnknownKeys = true
+                encodeDefaults = true
+            }
+    }
+}

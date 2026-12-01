@@ -1,0 +1,10 @@
+.git
+.gradle
+.kotlin
+.idea
+**/build
+DerivedData
+local.properties
+.env
+.env.*
+*.DS_Store
