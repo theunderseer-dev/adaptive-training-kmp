@@ -52,9 +52,42 @@ jobs:
       - name: Assemble Android Debug APK
         run: ./gradlew :androidApp:assembleDebug --stacktrace
 
-  verify-ios:
-    name: iOS Framework, Tests & Xcode Build
-    runs-on: macos-26
+  detect-changes:
+    name: Detect iOS-Impacting Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ios_changed: ${{ steps.filter.outputs.ios_changed }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Check iOS-impacting paths
+        id: filter
+        run: |
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            echo "ios_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed_files="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")"
+          echo "Changed files against origin/${{ github.base_ref }}:"
+          echo "$changed_files"
+
+          if echo "$changed_files" | grep -Eq '^(shared/|composeApp/|iosApp/|data/|gradle/|build\.gradle\.kts$|settings\.gradle\.kts$|gradle\.properties$|\.github/workflows/ci\.yml$)'; then
+            echo "ios_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ios_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-ios:
+    name: Run iOS Framework, Tests & Xcode Build
+    needs: detect-changes
+    if: needs.detect-changes.outputs.ios_changed == 'true'
+    runs-on: ${{ fromJSON(vars.IOS_RUNNER_LABELS || '["macos-26"]') }}
     timeout-minutes: 30
     defaults:
       run:
@@ -70,6 +103,27 @@ jobs:
           distribution: zulu
           java-version: "21"
 
+      - name: Resolve Android SDK Path
+        run: |
+          if [[ -z "${ANDROID_HOME:-}" && -z "${ANDROID_SDK_ROOT:-}" ]]; then
+            for candidate in "$HOME/Library/Android/sdk" "$HOME/Documents/Android/sdk"; do
+              if [[ -d "$candidate" ]]; then
+                printf 'ANDROID_HOME=%s\n' "$candidate" >> "$GITHUB_ENV"
+                printf 'ANDROID_SDK_ROOT=%s\n' "$candidate" >> "$GITHUB_ENV"
+                break
+              fi
+            done
+          fi
+
+      - name: Cache Kotlin/Native Toolchain (~/.konan)
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache@v5
+        with:
+          path: ~/.konan
+          key: konan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: |
+            konan-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
@@ -80,6 +134,10 @@ jobs:
         run: |
           if [[ -d "/Applications/Xcode_26.4.app/Contents/Developer" ]]; then
             export DEVELOPER_DIR="/Applications/Xcode_26.4.app/Contents/Developer"
+          elif [[ "$(xcode-select -p 2>/dev/null)" == "/Library/Developer/CommandLineTools" && -d "/Applications/Xcode.app/Contents/Developer" ]]; then
+            export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+          fi
+          if [[ -n "${DEVELOPER_DIR:-}" ]]; then
             printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
           fi
           xcodebuild -version
@@ -127,7 +185,36 @@ jobs:
           -scheme iosApp
           -configuration Debug
           -destination "id=$SIMULATOR_ID"
+          -derivedDataPath "${RUNNER_TEMP}/DerivedData"
           CODE_SIGNING_ALLOWED=NO
+
+  verify-ios:
+    name: iOS Framework, Tests & Xcode Build
+    needs:
+      - detect-changes
+      - build-ios
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Evaluate iOS Verification Result
+        run: |
+          ios_changed="${{ needs.detect-changes.outputs.ios_changed }}"
+          build_result="${{ needs.build-ios.result }}"
+
+          if [[ "$ios_changed" != "true" && "$build_result" == "skipped" ]]; then
+            echo "No iOS-impacting files changed in this PR; macOS build skipped."
+            exit 0
+          fi
+
+          if [[ "$ios_changed" == "true" && "$build_result" == "success" ]]; then
+            echo "iOS build and simulator tests succeeded."
+            exit 0
+          fi
+
+          printf '::error::iOS verification did not succeed (ios_changed=%s, build_result=%s).\n' "$ios_changed" "$build_result"
+          exit 1
 
   prompt-evals:
     name: Live Gemini Prompt Evals
