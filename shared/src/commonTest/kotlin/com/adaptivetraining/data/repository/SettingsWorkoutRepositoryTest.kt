@@ -4,7 +4,10 @@ import app.cash.turbine.test
 import com.adaptivetraining.data.catalog.BundledCatalogDataSource
 import com.adaptivetraining.domain.ai.RuleBasedLocalAssessmentEngine
 import com.adaptivetraining.domain.fixture.DefaultWeeklyPlanFixture
+import com.adaptivetraining.domain.model.ActiveAdaptationContext
 import com.adaptivetraining.domain.model.CheckInEntry
+import com.adaptivetraining.domain.model.ExerciseSubstitution
+import com.adaptivetraining.domain.model.PlanAdaptationDiff
 import com.adaptivetraining.domain.model.ReadinessLevel
 import com.adaptivetraining.domain.model.WeeklyPlan
 import com.adaptivetraining.domain.model.WorkoutDay
@@ -16,6 +19,7 @@ import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -164,5 +168,49 @@ class SettingsWorkoutRepositoryTest {
                 },
             )
             assertTrue(alternatives.any { it.id == "pec_deck_machine_fly" })
+        }
+
+    @Test
+    fun applyAdaptationPersistsContextAcrossRestartAndClearsOnReset() =
+        runTest {
+            val sharedSettings = MapSettings()
+            val dispatchers = TestDispatcherProvider(UnconfinedTestDispatcher(testScheduler))
+            val catalogSource = BundledCatalogDataSource(dispatchers)
+            val firstRepo = SettingsWorkoutRepository(sharedSettings, catalogSource, dispatchers)
+
+            val adaptedPlan = DefaultWeeklyPlanFixture.create().copy(id = "elbow_adapted_plan")
+            val diff =
+                PlanAdaptationDiff(
+                    summary = "Swapped bench press for pec deck.",
+                    detectedConstraints = listOf("elbow_pain"),
+                    substitutions =
+                        listOf(
+                            ExerciseSubstitution(
+                                dayOfWeek = "Monday",
+                                originalExerciseId = "barbell_bench_press",
+                                replacementExerciseId = "pec_deck_machine_fly",
+                                reason = "Avoids elbow extension stress.",
+                            ),
+                        ),
+                    updatedPlan = adaptedPlan,
+                )
+
+            assertNull(firstRepo.getAdaptationContext())
+            firstRepo.applyAdaptation(diff)
+
+            val restartedRepo = SettingsWorkoutRepository(sharedSettings, catalogSource, dispatchers)
+            assertEquals("elbow_adapted_plan", restartedRepo.getActivePlan().id)
+            assertEquals(
+                ActiveAdaptationContext(
+                    summary = "Swapped bench press for pec deck.",
+                    detectedConstraints = listOf("elbow_pain"),
+                    substitutionCount = 1,
+                ),
+                restartedRepo.getAdaptationContext(),
+            )
+
+            restartedRepo.resetToDefaultPlan()
+            assertNull(restartedRepo.getAdaptationContext())
+            assertEquals(DefaultWeeklyPlanFixture.DEFAULT_PLAN_ID, restartedRepo.getActivePlan().id)
         }
 }

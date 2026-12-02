@@ -1,88 +1,86 @@
 package com.adaptivetraining.ui
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.adaptivetraining.domain.fixture.DefaultWeeklyPlanFixture
-import com.adaptivetraining.domain.model.WorkoutDay
-import com.adaptivetraining.domain.repository.WorkoutRepository
-import org.koin.compose.koinInject
-
-private val MinimalLightColorScheme =
-    lightColorScheme(
-        primary = Color(0xFF111111),
-        onPrimary = Color(0xFFFFFFFF),
-        background = Color(0xFFFAFAFA),
-        onBackground = Color(0xFF111111),
-        surface = Color(0xFFFFFFFF),
-        onSurface = Color(0xFF111111),
-        surfaceVariant = Color(0xFFF2F2F7),
-        onSurfaceVariant = Color(0xFF48484A),
-    )
+import com.adaptivetraining.presentation.adapt.AdaptPlanIntent
+import com.adaptivetraining.presentation.adapt.AdaptPlanViewModel
+import com.adaptivetraining.presentation.checkin.CheckInViewModel
+import com.adaptivetraining.presentation.weeklyplan.WeeklyPlanViewModel
+import com.adaptivetraining.ui.navigation.AppTab
+import com.adaptivetraining.ui.screens.AdaptPlanScreen
+import com.adaptivetraining.ui.screens.CheckInScreen
+import com.adaptivetraining.ui.screens.WeeklyPlanScreen
+import com.adaptivetraining.ui.theme.AdaptiveTrainingTheme
+import org.koin.compose.viewmodel.koinViewModel
 
 @Composable
 fun App() {
-    val repository: WorkoutRepository = koinInject()
-    val fallbackPlan = remember { DefaultWeeklyPlanFixture.create() }
-    val activePlan by repository.observeActivePlan().collectAsStateWithLifecycle(initialValue = fallbackPlan)
+    val weeklyPlanViewModel: WeeklyPlanViewModel = koinViewModel()
+    val adaptPlanViewModel: AdaptPlanViewModel = koinViewModel()
+    val checkInViewModel: CheckInViewModel = koinViewModel()
 
-    MaterialTheme(colorScheme = MinimalLightColorScheme) {
-        Scaffold(containerColor = MaterialTheme.colorScheme.background) { innerPadding ->
+    val weeklyPlanState by weeklyPlanViewModel.uiState.collectAsStateWithLifecycle()
+    val adaptState by adaptPlanViewModel.uiState.collectAsStateWithLifecycle()
+    val checkInState by checkInViewModel.uiState.collectAsStateWithLifecycle()
+
+    var selectedTab by rememberSaveable { mutableStateOf(AppTab.PLAN) }
+
+    AdaptiveTrainingTheme {
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
+            bottomBar = {
+                AdaptiveBottomBar(
+                    selectedTab = selectedTab,
+                    onSelectTab = { selectedTab = it },
+                )
+            },
+        ) { innerPadding ->
             Surface(
-                modifier =
-                    Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding),
+                modifier = Modifier.fillMaxSize().padding(innerPadding),
                 color = MaterialTheme.colorScheme.background,
             ) {
-                LazyColumn(
-                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    item(key = "header") {
-                        Column {
-                            Text(
-                                text = "Adaptive Training",
-                                style = MaterialTheme.typography.headlineMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = activePlan.weekLabel,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
+                when (selectedTab) {
+                    AppTab.PLAN ->
+                        WeeklyPlanScreen(
+                            uiState = weeklyPlanState,
+                            onIntent = weeklyPlanViewModel::onIntent,
+                            onNavigateToAdapt = { selectedTab = AppTab.ADAPT },
+                            onNavigateToCheckIn = { selectedTab = AppTab.CHECK_IN },
+                        )
 
-                    items(
-                        items = activePlan.days,
-                        key = WorkoutDay::dayOfWeek,
-                    ) { day ->
-                        WorkoutDayCard(day = day)
-                    }
+                    AppTab.ADAPT ->
+                        AdaptPlanScreen(
+                            uiState = adaptState,
+                            onIntent = adaptPlanViewModel::onIntent,
+                            onNavigateToPlan = { selectedTab = AppTab.PLAN },
+                        )
+
+                    AppTab.CHECK_IN ->
+                        CheckInScreen(
+                            uiState = checkInState,
+                            onIntent = checkInViewModel::onIntent,
+                            onHandoffToAdapt = { suggestedConstraint ->
+                                adaptPlanViewModel.onIntent(
+                                    AdaptPlanIntent.PrefillFromCheckIn(suggestedConstraint),
+                                )
+                                selectedTab = AppTab.ADAPT
+                            },
+                        )
                 }
             }
         }
@@ -90,29 +88,34 @@ fun App() {
 }
 
 @Composable
-private fun WorkoutDayCard(day: WorkoutDay) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors =
-            CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surface,
-            ),
+private fun AdaptiveBottomBar(
+    selectedTab: AppTab,
+    onSelectTab: (AppTab) -> Unit,
+) {
+    NavigationBar(
+        containerColor = MaterialTheme.colorScheme.surface,
+        tonalElevation = 0.dp,
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Text(
-                text = "${day.dayOfWeek} · ${day.title}",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Medium,
+        AppTab.entries.forEach { tab ->
+            val selected = tab == selectedTab
+            NavigationBarItem(
+                selected = selected,
+                onClick = { onSelectTab(tab) },
+                icon = {
+                    Text(
+                        text = tab.badgeSymbol,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    )
+                },
+                label = {
+                    Text(
+                        text = tab.title,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    )
+                },
             )
-            Spacer(modifier = Modifier.height(8.dp))
-            day.items.forEach { item ->
-                Text(
-                    text = "${item.exerciseId} — ${item.sets} × ${item.reps}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = 2.dp),
-                )
-            }
         }
     }
 }

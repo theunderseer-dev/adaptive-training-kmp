@@ -3,3 +3,6 @@ PRODUCT_NAME = AdaptiveTraining
 PRODUCT_BUNDLE_IDENTIFIER = com.adaptivetraining.iosApp
 CURRENT_PROJECT_VERSION = 1
 MARKETING_VERSION = 0.1.0
+SERVER_BASE_URL = http:/$()/localhost:8080
+
+#include? "Config.local.xcconfig"

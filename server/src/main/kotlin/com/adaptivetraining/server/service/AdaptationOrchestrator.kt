@@ -330,7 +330,7 @@ class AdaptationOrchestrator(
     }
 
     companion object {
-        const val DEFAULT_REQUEST_TIMEOUT_MS = 45_000L
+        const val DEFAULT_REQUEST_TIMEOUT_MS = 60_000L
         const val MAX_RETRIES = 1
         private const val NANOS_PER_MILLI = 1_000_000L
         private val OrchestratorJson =

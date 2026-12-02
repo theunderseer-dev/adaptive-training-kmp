@@ -17,6 +17,7 @@ import com.adaptivetraining.server.ai.FindSafeAlternativesArgs
 import com.adaptivetraining.server.ai.FindSafeAlternativesTool
 import com.adaptivetraining.server.ai.GetCurrentPlanArgs
 import com.adaptivetraining.server.ai.GetCurrentPlanTool
+import com.adaptivetraining.server.ai.KoogGeminiModelRunner
 import com.adaptivetraining.server.ai.ModelGenerationOutput
 import com.adaptivetraining.server.telemetry.AiTelemetryLogger
 import com.adaptivetraining.util.DefaultDispatcherProvider
@@ -267,6 +268,8 @@ class AdaptationRoutesAndResilienceTest {
             assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
             val error = json.decodeFromString(AdaptationErrorPayload.serializer(), response.bodyAsText())
             assertEquals(AdaptationErrorCode.MISSING_API_KEY, error.code)
+            assertEquals("gemini-3.8-flash", KoogGeminiModelRunner.resolveGeminiModel(null).id)
+            assertEquals("gemini-4-hydrogen", KoogGeminiModelRunner.resolveGeminiModel("gemini-4-hydrogen").id)
         }
 
     private fun createRetryCapturingRunner(
