@@ -2,8 +2,10 @@ package com.adaptivetraining.data.repository
 
 import com.adaptivetraining.data.catalog.CatalogDataSource
 import com.adaptivetraining.domain.fixture.DefaultWeeklyPlanFixture
+import com.adaptivetraining.domain.model.ActiveAdaptationContext
 import com.adaptivetraining.domain.model.CheckInEntry
 import com.adaptivetraining.domain.model.Exercise
+import com.adaptivetraining.domain.model.PlanAdaptationDiff
 import com.adaptivetraining.domain.model.WeeklyPlan
 import com.adaptivetraining.domain.repository.WorkoutRepository
 import com.adaptivetraining.util.DispatcherProvider
@@ -32,12 +34,20 @@ class SettingsWorkoutRepository(
     private val checkInMutex = Mutex()
 
     private var cachedCatalog: List<Exercise>? = null
+    private var adaptationContextLoaded = false
     private val activePlanState = MutableStateFlow<WeeklyPlan?>(null)
+    private val adaptationContextState = MutableStateFlow<ActiveAdaptationContext?>(null)
 
     override fun observeActivePlan(): Flow<WeeklyPlan> =
         flow {
             getActivePlan()
             emitAll(activePlanState.filterNotNull())
+        }.distinctUntilChanged()
+
+    override fun observeAdaptationContext(): Flow<ActiveAdaptationContext?> =
+        flow {
+            getAdaptationContext()
+            emitAll(adaptationContextState)
         }.distinctUntilChanged()
 
     override suspend fun getExerciseCatalog(): List<Exercise> {
@@ -101,6 +111,32 @@ class SettingsWorkoutRepository(
         }
     }
 
+    override suspend fun getAdaptationContext(): ActiveAdaptationContext? {
+        if (adaptationContextLoaded) {
+            return adaptationContextState.value
+        }
+        return planMutex.withLock {
+            if (adaptationContextLoaded) {
+                return@withLock adaptationContextState.value
+            }
+            val rawContext =
+                withContext(dispatchers.io) {
+                    settings.getStringOrNull(KEY_ACTIVE_ADAPTATION_CONTEXT)
+                }
+            val loadedContext =
+                if (rawContext.isNullOrBlank()) {
+                    null
+                } else {
+                    withContext(dispatchers.default) {
+                        json.decodeFromString(ActiveAdaptationContext.serializer(), rawContext)
+                    }
+                }
+            adaptationContextState.update { loadedContext }
+            adaptationContextLoaded = true
+            loadedContext
+        }
+    }
+
     override suspend fun saveActivePlan(plan: WeeklyPlan) {
         planMutex.withLock {
             val encoded =
@@ -114,25 +150,51 @@ class SettingsWorkoutRepository(
         }
     }
 
+    override suspend fun applyAdaptation(diff: PlanAdaptationDiff) {
+        val context =
+            ActiveAdaptationContext(
+                summary = diff.summary,
+                detectedConstraints = diff.detectedConstraints,
+                substitutionCount = diff.substitutions.size,
+            )
+        planMutex.withLock {
+            val (encodedPlan, encodedContext) =
+                withContext(dispatchers.default) {
+                    json.encodeToString(WeeklyPlan.serializer(), diff.updatedPlan) to
+                        json.encodeToString(ActiveAdaptationContext.serializer(), context)
+                }
+            withContext(dispatchers.io) {
+                settings.putString(KEY_ACTIVE_WEEKLY_PLAN, encodedPlan)
+                settings.putString(KEY_ACTIVE_ADAPTATION_CONTEXT, encodedContext)
+            }
+            adaptationContextLoaded = true
+            activePlanState.update { diff.updatedPlan }
+            adaptationContextState.update { context }
+        }
+    }
+
     override suspend fun resetToDefaultPlan(): WeeklyPlan {
         val defaultPlan = DefaultWeeklyPlanFixture.create()
         planMutex.withLock {
             withContext(dispatchers.io) {
                 settings.remove(KEY_ACTIVE_WEEKLY_PLAN)
+                settings.remove(KEY_ACTIVE_ADAPTATION_CONTEXT)
             }
+            adaptationContextLoaded = true
             activePlanState.update { defaultPlan }
+            adaptationContextState.update { null }
         }
         return defaultPlan
     }
 
     override suspend fun getCheckInHistory(): List<CheckInEntry> =
         checkInMutex.withLock {
-            readCheckInsLocked()
+            readCheckInsFromSettings(settings = settings, dispatchers = dispatchers, json = json)
         }
 
     override suspend fun recordCheckIn(entry: CheckInEntry) {
         checkInMutex.withLock {
-            val updated = readCheckInsLocked() + entry
+            val updated = readCheckInsFromSettings(settings = settings, dispatchers = dispatchers, json = json) + entry
             val encoded =
                 withContext(dispatchers.default) {
                     json.encodeToString(ListSerializer(CheckInEntry.serializer()), updated)
@@ -143,21 +205,9 @@ class SettingsWorkoutRepository(
         }
     }
 
-    private suspend fun readCheckInsLocked(): List<CheckInEntry> {
-        val rawHistory =
-            withContext(dispatchers.io) {
-                settings.getStringOrNull(KEY_CHECK_IN_HISTORY)
-            }
-        if (rawHistory.isNullOrBlank()) {
-            return emptyList()
-        }
-        return withContext(dispatchers.default) {
-            json.decodeFromString(ListSerializer(CheckInEntry.serializer()), rawHistory)
-        }
-    }
-
     companion object {
         const val KEY_ACTIVE_WEEKLY_PLAN = "active_weekly_plan_v1"
+        const val KEY_ACTIVE_ADAPTATION_CONTEXT = "active_adaptation_context_v1"
         const val KEY_CHECK_IN_HISTORY = "check_in_history_v1"
 
         val DefaultRepositoryJson: Json =
@@ -165,5 +215,22 @@ class SettingsWorkoutRepository(
                 ignoreUnknownKeys = true
                 encodeDefaults = true
             }
+    }
+}
+
+private suspend fun readCheckInsFromSettings(
+    settings: Settings,
+    dispatchers: DispatcherProvider,
+    json: Json,
+): List<CheckInEntry> {
+    val rawHistory =
+        withContext(dispatchers.io) {
+            settings.getStringOrNull(SettingsWorkoutRepository.KEY_CHECK_IN_HISTORY)
+        }
+    if (rawHistory.isNullOrBlank()) {
+        return emptyList()
+    }
+    return withContext(dispatchers.default) {
+        json.decodeFromString(ListSerializer(CheckInEntry.serializer()), rawHistory)
     }
 }

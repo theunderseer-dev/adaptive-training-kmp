@@ -1,0 +1,335 @@
+package com.adaptivetraining.presentation.adapt
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.adaptivetraining.domain.ai.CloudAdaptationService
+import com.adaptivetraining.domain.model.AdaptationStreamEvent
+import com.adaptivetraining.domain.model.AiTelemetryRecord
+import com.adaptivetraining.domain.model.Exercise
+import com.adaptivetraining.domain.model.ExerciseSubstitution
+import com.adaptivetraining.domain.model.PlanAdaptationDiff
+import com.adaptivetraining.domain.model.PlanAdaptationRequest
+import com.adaptivetraining.domain.repository.WorkoutRepository
+import com.adaptivetraining.domain.validation.PlanValidationResult
+import com.adaptivetraining.domain.validation.PlanValidator
+import com.adaptivetraining.presentation.LabelFormatter
+import com.adaptivetraining.util.DispatcherProvider
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.io.IOException
+import kotlinx.serialization.SerializationException
+
+enum class AdaptStep {
+    IDLE,
+    STREAMING,
+    DIFF_READY,
+    APPLIED,
+    ERROR,
+}
+
+data class SubstitutionDiffUiModel(
+    val dayOfWeek: String,
+    val originalExerciseId: String,
+    val originalExerciseName: String,
+    val replacementExerciseId: String,
+    val replacementExerciseName: String,
+    val reason: String,
+)
+
+data class AdaptPlanUiState(
+    val step: AdaptStep = AdaptStep.IDLE,
+    val constraintInput: String = "",
+    val streamStageMessage: String? = null,
+    val streamedRationale: String = "",
+    val pendingDiff: PlanAdaptationDiff? = null,
+    val substitutionCards: List<SubstitutionDiffUiModel> = emptyList(),
+    val detectedConstraintBadges: List<String> = emptyList(),
+    val telemetry: AiTelemetryRecord? = null,
+    val errorMessage: String? = null,
+    val isRetryableError: Boolean = false,
+)
+
+sealed interface AdaptPlanIntent {
+    data class UpdateConstraintInput(
+        val text: String,
+    ) : AdaptPlanIntent
+
+    data class PrefillFromCheckIn(
+        val suggestedConstraint: String,
+    ) : AdaptPlanIntent
+
+    data object SubmitAdaptation : AdaptPlanIntent
+
+    data object RetryAdaptation : AdaptPlanIntent
+
+    data object CancelStreaming : AdaptPlanIntent
+
+    data object ApplyAdaptedPlan : AdaptPlanIntent
+
+    data object StartNewAdaptation : AdaptPlanIntent
+}
+
+class AdaptPlanViewModel(
+    private val repository: WorkoutRepository,
+    private val cloudAdaptationService: CloudAdaptationService,
+    private val planValidator: PlanValidator,
+    private val dispatchers: DispatcherProvider,
+) : ViewModel() {
+    private val _uiState = MutableStateFlow(AdaptPlanUiState())
+    val uiState: StateFlow<AdaptPlanUiState> = _uiState.asStateFlow()
+
+    private var streamingJob: Job? = null
+
+    fun onIntent(intent: AdaptPlanIntent) {
+        when (intent) {
+            is AdaptPlanIntent.UpdateConstraintInput -> updateConstraint(intent.text)
+            is AdaptPlanIntent.PrefillFromCheckIn -> prefillConstraint(intent.suggestedConstraint)
+            AdaptPlanIntent.SubmitAdaptation -> launchAdaptationStream()
+            AdaptPlanIntent.RetryAdaptation -> launchAdaptationStream()
+            AdaptPlanIntent.CancelStreaming -> cancelActiveStream()
+            AdaptPlanIntent.ApplyAdaptedPlan -> applyPendingDiff()
+            AdaptPlanIntent.StartNewAdaptation -> resetToIdle()
+        }
+    }
+
+    private fun updateConstraint(text: String) {
+        _uiState.update { current ->
+            val nextStep =
+                if (current.step == AdaptStep.ERROR || current.step == AdaptStep.APPLIED) {
+                    AdaptStep.IDLE
+                } else {
+                    current.step
+                }
+            current.copy(
+                step = nextStep,
+                constraintInput = text,
+                errorMessage = if (nextStep == AdaptStep.IDLE) null else current.errorMessage,
+            )
+        }
+    }
+
+    private fun prefillConstraint(suggestedConstraint: String) {
+        val trimmed = suggestedConstraint.trim()
+        if (trimmed.isEmpty()) {
+            return
+        }
+        streamingJob?.cancel()
+        streamingJob = null
+        _uiState.update {
+            AdaptPlanUiState(
+                step = AdaptStep.IDLE,
+                constraintInput = trimmed,
+            )
+        }
+    }
+
+    private fun cancelActiveStream() {
+        streamingJob?.cancel()
+        streamingJob = null
+        _uiState.update { current ->
+            current.copy(
+                step = AdaptStep.IDLE,
+                streamStageMessage = null,
+            )
+        }
+    }
+
+    private fun resetToIdle() {
+        streamingJob?.cancel()
+        streamingJob = null
+        _uiState.update { AdaptPlanUiState() }
+    }
+
+    private fun launchAdaptationStream() {
+        val normalizedConstraint = _uiState.value.constraintInput.trim()
+        if (normalizedConstraint.isEmpty()) {
+            _uiState.update { current ->
+                current.copy(
+                    step = AdaptStep.ERROR,
+                    errorMessage = "Describe your injury, pain, or training constraint first.",
+                    isRetryableError = false,
+                )
+            }
+            return
+        }
+
+        streamingJob?.cancel()
+        streamingJob =
+            viewModelScope.launch {
+                _uiState.update(AdaptPlanUiState::toStreamingStart)
+                try {
+                    val activePlan = repository.getActivePlan()
+                    val catalog = repository.getExerciseCatalog()
+                    val request =
+                        PlanAdaptationRequest(
+                            userConstraint = normalizedConstraint,
+                            currentPlan = activePlan,
+                        )
+                    cloudAdaptationService.streamAdaptation(request).collect { event ->
+                        handleStreamEvent(event = event, catalog = catalog)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (ioError: IOException) {
+                    transitionToError(message = ioError.message ?: "Network stream interrupted.", retryable = true)
+                } catch (serializationError: SerializationException) {
+                    transitionToError(
+                        message = serializationError.message ?: "Invalid server payload.",
+                        retryable = true,
+                    )
+                } catch (stateError: IllegalStateException) {
+                    transitionToError(message = stateError.message ?: "Adaptation failed.", retryable = true)
+                }
+            }
+    }
+
+    private suspend fun handleStreamEvent(
+        event: AdaptationStreamEvent,
+        catalog: List<Exercise>,
+    ) {
+        when (event) {
+            is AdaptationStreamEvent.Status ->
+                _uiState.update { current ->
+                    current.copy(streamStageMessage = event.message)
+                }
+
+            is AdaptationStreamEvent.RationaleChunk ->
+                _uiState.update { current ->
+                    current.copy(streamedRationale = appendChunkCleanly(current.streamedRationale, event.text))
+                }
+
+            is AdaptationStreamEvent.Completed ->
+                finalizeCompletedDiff(diff = event.diff, telemetry = event.telemetry, catalog = catalog)
+
+            is AdaptationStreamEvent.Failed ->
+                transitionToError(message = event.error.message, retryable = event.error.retryable)
+        }
+    }
+
+    private suspend fun finalizeCompletedDiff(
+        diff: PlanAdaptationDiff,
+        telemetry: AiTelemetryRecord,
+        catalog: List<Exercise>,
+    ) {
+        when (val validation = planValidator.validateAdaptationDiff(diff = diff, catalog = catalog)) {
+            PlanValidationResult.Valid -> {
+                val (cards, badges) =
+                    withContext(dispatchers.default) {
+                        val catalogById = catalog.associateBy(Exercise::id)
+                        val mappedCards = diff.substitutions.map { sub -> mapSubstitution(sub, catalogById) }
+                        val mappedBadges =
+                            diff.detectedConstraints
+                                .map(LabelFormatter::formatTag)
+                                .filter(String::isNotEmpty)
+                                .distinct()
+                        mappedCards to mappedBadges
+                    }
+                _uiState.update { current ->
+                    current.copy(
+                        step = AdaptStep.DIFF_READY,
+                        streamStageMessage = null,
+                        streamedRationale = diff.summary.ifBlank { current.streamedRationale },
+                        pendingDiff = diff,
+                        substitutionCards = cards,
+                        detectedConstraintBadges = badges,
+                        telemetry = telemetry,
+                        errorMessage = null,
+                        isRetryableError = false,
+                    )
+                }
+            }
+
+            is PlanValidationResult.Invalid ->
+                transitionToError(
+                    message = "Safety validation rejected plan:\n${validation.formatErrorReport()}",
+                    retryable = true,
+                )
+        }
+    }
+
+    private fun applyPendingDiff() {
+        val diff = _uiState.value.pendingDiff ?: return
+        if (_uiState.value.step != AdaptStep.DIFF_READY) {
+            return
+        }
+        viewModelScope.launch {
+            try {
+                repository.applyAdaptation(diff)
+                _uiState.update { current ->
+                    current.copy(
+                        step = AdaptStep.APPLIED,
+                        errorMessage = null,
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (ioError: IOException) {
+                transitionToError(message = ioError.message ?: "Failed to save adapted plan.", retryable = true)
+            } catch (stateError: IllegalStateException) {
+                transitionToError(message = stateError.message ?: "Failed to save adapted plan.", retryable = true)
+            }
+        }
+    }
+
+    private fun transitionToError(
+        message: String,
+        retryable: Boolean,
+    ) {
+        _uiState.update { current ->
+            current.copy(
+                step = AdaptStep.ERROR,
+                streamStageMessage = null,
+                errorMessage = message,
+                isRetryableError = retryable,
+            )
+        }
+    }
+}
+
+private fun AdaptPlanUiState.toStreamingStart(): AdaptPlanUiState =
+    copy(
+        step = AdaptStep.STREAMING,
+        streamStageMessage = "Connecting to Cloud AI coach...",
+        streamedRationale = "",
+        pendingDiff = null,
+        substitutionCards = emptyList(),
+        detectedConstraintBadges = emptyList(),
+        telemetry = null,
+        errorMessage = null,
+        isRetryableError = false,
+    )
+
+private fun mapSubstitution(
+    substitution: ExerciseSubstitution,
+    catalogById: Map<String, Exercise>,
+): SubstitutionDiffUiModel =
+    SubstitutionDiffUiModel(
+        dayOfWeek = substitution.dayOfWeek,
+        originalExerciseId = substitution.originalExerciseId,
+        originalExerciseName =
+            catalogById[substitution.originalExerciseId]?.name
+                ?: LabelFormatter.formatTag(substitution.originalExerciseId),
+        replacementExerciseId = substitution.replacementExerciseId,
+        replacementExerciseName =
+            catalogById[substitution.replacementExerciseId]?.name
+                ?: LabelFormatter.formatTag(substitution.replacementExerciseId),
+        reason = substitution.reason,
+    )
+
+private fun appendChunkCleanly(
+    existing: String,
+    incoming: String,
+): String {
+    val trimmedIncoming = incoming.trim()
+    return when {
+        trimmedIncoming.isEmpty() || existing.endsWith(trimmedIncoming) -> existing
+        existing.isEmpty() -> incoming
+        else -> "$existing$incoming"
+    }
+}

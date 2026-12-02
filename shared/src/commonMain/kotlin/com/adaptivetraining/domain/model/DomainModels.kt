@@ -51,6 +51,13 @@ data class PlanAdaptationDiff(
 )
 
 @Serializable
+data class ActiveAdaptationContext(
+    val summary: String,
+    val detectedConstraints: List<String>,
+    val substitutionCount: Int,
+)
+
+@Serializable
 enum class ReadinessLevel {
     HIGH,
     MODERATE,

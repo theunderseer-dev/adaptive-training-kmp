@@ -1,10 +1,12 @@
 package com.adaptivetraining.server.ai
 
 import ai.koog.agents.core.agent.AIAgent
+import ai.koog.agents.core.agent.exception.AIAgentException
 import ai.koog.agents.core.tools.ToolRegistry
 import ai.koog.agents.ext.agent.structuredOutputWithToolsStrategy
 import ai.koog.agents.features.eventHandler.feature.handleEvents
 import ai.koog.prompt.executor.clients.ConnectionTimeoutConfig
+import ai.koog.prompt.executor.clients.LLMClientException
 import ai.koog.prompt.executor.clients.google.GoogleClientSettings
 import ai.koog.prompt.executor.clients.google.GoogleLLMClient
 import ai.koog.prompt.executor.clients.google.GoogleModels
@@ -20,6 +22,7 @@ import com.adaptivetraining.domain.model.Exercise
 import com.adaptivetraining.domain.model.PlanAdaptationDiff
 import com.adaptivetraining.domain.model.WeeklyPlan
 import com.adaptivetraining.util.DispatcherProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -75,7 +78,7 @@ class KoogGeminiModelRunner(
             )
 
         return GoogleLLMClient(apiKey = apiKey, settings = clientSettings).use { googleClient ->
-            runKoogAgent(
+            runWithCapacityFallback(
                 googleClient = googleClient,
                 input = input,
                 onProgress = onProgress,
@@ -83,12 +86,70 @@ class KoogGeminiModelRunner(
         }
     }
 
-    private suspend fun runKoogAgent(
+    private suspend fun runWithCapacityFallback(
         googleClient: GoogleLLMClient,
         input: AdaptationGenerationInput,
         onProgress: suspend (AdaptationStreamEvent) -> Unit,
     ): ModelGenerationOutput {
-        val selectedModel = resolveGeminiModel(modelIdOverride)
+        val candidates = resolveCandidateModels(modelIdOverride)
+        var lastFailure: Throwable? = null
+
+        for ((index, candidateModel) in candidates.withIndex()) {
+            val attempt = tryCandidateModel(googleClient, candidateModel, input, onProgress)
+            attempt.onSuccess { return it }
+            val error = attempt.exceptionOrNull() ?: IllegalStateException("Model execution failed.")
+            lastFailure = error
+            if (!isTransientCapacityError(error) || index == candidates.lastIndex) {
+                throw error
+            }
+            notifyFallback(nextModelId = candidates[index + 1].id, onProgress = onProgress)
+        }
+
+        lastFailure?.let { throw it }
+        error("No Gemini model candidates available.")
+    }
+
+    private suspend fun tryCandidateModel(
+        googleClient: GoogleLLMClient,
+        candidateModel: LLModel,
+        input: AdaptationGenerationInput,
+        onProgress: suspend (AdaptationStreamEvent) -> Unit,
+    ): Result<ModelGenerationOutput> =
+        try {
+            Result.success(
+                runKoogAgent(
+                    googleClient = googleClient,
+                    selectedModel = candidateModel,
+                    input = input,
+                    onProgress = onProgress,
+                ),
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (clientError: LLMClientException) {
+            Result.failure(clientError)
+        } catch (agentError: AIAgentException) {
+            Result.failure(agentError)
+        }
+
+    private suspend fun notifyFallback(
+        nextModelId: String,
+        onProgress: suspend (AdaptationStreamEvent) -> Unit,
+    ) {
+        onProgress(
+            AdaptationStreamEvent.Status(
+                stage = "model_fallback",
+                message = "Primary model under high demand; switching to $nextModelId...",
+            ),
+        )
+    }
+
+    private suspend fun runKoogAgent(
+        googleClient: GoogleLLMClient,
+        selectedModel: LLModel,
+        input: AdaptationGenerationInput,
+        onProgress: suspend (AdaptationStreamEvent) -> Unit,
+    ): ModelGenerationOutput {
         val executor = PromptExecutor.builder().addClient(googleClient).build()
         val toolRegistry = buildToolRegistry(input.activePlan, input.catalog)
         val structuredConfig = buildStructuredConfig(googleClient)
@@ -208,19 +269,51 @@ class KoogGeminiModelRunner(
     companion object {
         const val GEMINI_API_KEY_ENV = "GEMINI_API_KEY"
         const val GEMINI_MODEL_ENV = "GEMINI_MODEL"
-        private const val DEFAULT_MODEL_TIMEOUT_MS = 35_000L
+        const val DEFAULT_GEMINI_MODEL_ID = "gemini-3.8-flash"
+        private val FALLBACK_MODEL_IDS =
+            listOf(
+                DEFAULT_GEMINI_MODEL_ID,
+                "gemini-3.5-flash-lite",
+                "gemini-4-hydrogen",
+            )
+        private const val DEFAULT_MODEL_TIMEOUT_MS = 45_000L
         private const val CONNECT_TIMEOUT_MS = 10_000L
         private const val NANOS_PER_MILLI = 1_000_000L
         private const val UNSET_LATENCY = -1L
-        private const val MAX_AGENT_ITERATIONS = 12
+        private const val MAX_AGENT_ITERATIONS = 40
         private const val STRUCTURE_FIX_RETRIES = 1
 
         fun resolveGeminiModel(modelIdOverride: String?): LLModel {
-            val requested = modelIdOverride?.trim()?.takeIf(String::isNotEmpty)
-            if (requested != null) {
-                GoogleModels.models.firstOrNull { it.id.equals(requested, ignoreCase = true) }?.let { return it }
-            }
-            return GoogleModels.Gemini2_5Flash
+            val targetModelId =
+                modelIdOverride?.trim()?.takeIf(String::isNotEmpty)
+                    ?: DEFAULT_GEMINI_MODEL_ID
+            return GoogleModels.models.firstOrNull { it.id.equals(targetModelId, ignoreCase = true) }
+                ?: GoogleModels.Gemini2_5Flash.copy(id = targetModelId)
+        }
+
+        fun resolveCandidateModels(modelIdOverride: String?): List<LLModel> {
+            val primary = modelIdOverride?.trim()?.takeIf(String::isNotEmpty)
+            val orderedIds =
+                if (primary != null) {
+                    (listOf(primary) + FALLBACK_MODEL_IDS).distinct()
+                } else {
+                    FALLBACK_MODEL_IDS
+                }
+            return orderedIds.map(::resolveGeminiModel)
+        }
+
+        internal fun isTransientCapacityError(error: Throwable): Boolean {
+            val fullText =
+                buildString {
+                    append(error.message.orEmpty())
+                    append(' ')
+                    append(error.cause?.message.orEmpty())
+                }.lowercase()
+            return fullText.contains("503") ||
+                fullText.contains("429") ||
+                fullText.contains("high demand") ||
+                fullText.contains("unavailable") ||
+                fullText.contains("resource_exhausted")
         }
 
         fun buildSystemPrompt(catalog: List<Exercise>): String {
@@ -230,19 +323,40 @@ class KoogGeminiModelRunner(
                     .distinct()
                     .sorted()
                     .joinToString(", ")
+            val catalogSummaryLines =
+                catalog.joinToString("\n") { ex ->
+                    val muscles = ex.targetMuscles.joinToString(",")
+                    "- ${ex.id} | pattern=${ex.movementPattern} | muscles=$muscles | " +
+                        "contraindications=${ex.contraindications}"
+                }
 
-            return """
-                You are an expert sports biomechanics and strength-programming assistant.
-                Your job is to safely adapt a user's WeeklyPlan based on their reported injury or physical constraint.
-
-                MANDATORY PROTOCOL:
-                1. Call `getCurrentPlan` first to inspect every scheduled day and exerciseId.
-                2. Map the user's complaint to standardized contraindication tags from: [$knownContraindications].
-                3. For each aggravated exercise, call `findSafeAlternatives` with `excludedContraindications` and the exercise's movementPattern to retrieve verified replacements.
-                4. NEVER invent or hallucinate an exerciseId. Every exerciseId in `substitutions` and `updatedPlan` MUST come strictly from `getCurrentPlan` or `findSafeAlternatives`.
-                5. Ensure ZERO exercises in `updatedPlan` carry any tag listed in `detectedConstraints`.
-                6. Keep unaffected days and safe exercises intact to preserve training stimulus.
-                """.trimIndent()
+            return buildString {
+                appendLine("You are an expert sports biomechanics and strength-programming assistant.")
+                appendLine("Safely adapt a user's WeeklyPlan based on their reported injury or physical constraint.")
+                appendLine()
+                appendLine("MANDATORY PROTOCOL:")
+                appendLine("1. Call `getCurrentPlan` once to inspect every scheduled day and exerciseId.")
+                appendLine("2. Map the complaint to tags from [$knownContraindications] in `detectedConstraints`.")
+                appendLine(
+                    "3. Call `findSafeAlternatives` ONCE with `excludedContraindications` and `targetPattern = \"\"`.",
+                )
+                appendLine(
+                    "4. Check EVERY scheduled exercise across all 4 days against the Catalog Reference below. " +
+                        "Any exercise carrying ANY tag from `detectedConstraints` MUST be replaced.",
+                )
+                appendLine(
+                    "5. Even if asked to preserve a muscle group (e.g., shoulders), NEVER keep a contraindicated " +
+                        "exercise; swap it for a safe catalog variant (e.g., `dumbbell_lateral_raise` -> " +
+                        "`cable_lateral_raise_cuff` for `elbow_pain`).",
+                )
+                appendLine(
+                    "6. NEVER invent an exerciseId. Every exerciseId in `substitutions` and `updatedPlan` MUST " +
+                        "exist in the Catalog Reference with ZERO excluded contraindications.",
+                )
+                appendLine()
+                appendLine("CATALOG REFERENCE:")
+                append(catalogSummaryLines)
+            }
         }
 
         fun buildUserPrompt(
@@ -252,15 +366,18 @@ class KoogGeminiModelRunner(
             if (validationFeedback.isNullOrBlank()) {
                 "User constraint: ${userConstraint.trim()}"
             } else {
-                """
-                User constraint: ${userConstraint.trim()}
-
-                CRITICAL SELF-CORRECTION REQUIRED:
-                Your previous PlanAdaptationDiff failed deterministic catalog/biomechanics validation with:
-                $validationFeedback
-
-                Call `findSafeAlternatives` and return a corrected PlanAdaptationDiff where 100% of exerciseIds exist in exercise_catalog.json and 0 exercises violate the excluded contraindications.
-                """.trimIndent()
+                buildString {
+                    appendLine("User constraint: ${userConstraint.trim()}")
+                    appendLine()
+                    appendLine("CRITICAL SELF-CORRECTION REQUIRED:")
+                    appendLine("Your previous PlanAdaptationDiff failed deterministic safety validation:")
+                    appendLine(validationFeedback)
+                    appendLine()
+                    append(
+                        "Remove EVERY exercise named above from `updatedPlan` and replace it with an exercise " +
+                            "from `findSafeAlternatives` that has ZERO tags from `detectedConstraints`.",
+                    )
+                }
             }
     }
 }

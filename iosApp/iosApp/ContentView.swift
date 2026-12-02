@@ -13,6 +13,6 @@ struct ComposeHostView: UIViewControllerRepresentable {
 struct ContentView: View {
     var body: some View {
         ComposeHostView()
-            .ignoresSafeArea(.keyboard)
+            .ignoresSafeArea()
     }
 }

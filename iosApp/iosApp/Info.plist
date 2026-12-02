@@ -22,6 +22,15 @@
 	<string>1</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>ServerBaseUrl</key>
+	<string>$(SERVER_BASE_URL)</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Adaptive Training connects to your local Ktor AI proxy over Wi-Fi to stream workout plan adaptations.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

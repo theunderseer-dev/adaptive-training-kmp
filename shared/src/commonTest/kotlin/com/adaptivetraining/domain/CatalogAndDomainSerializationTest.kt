@@ -2,6 +2,7 @@ package com.adaptivetraining.domain
 
 import com.adaptivetraining.data.catalog.BundledCatalogDataSource
 import com.adaptivetraining.domain.fixture.DefaultWeeklyPlanFixture
+import com.adaptivetraining.domain.model.ActiveAdaptationContext
 import com.adaptivetraining.domain.model.AdaptationErrorCode
 import com.adaptivetraining.domain.model.AdaptationErrorPayload
 import com.adaptivetraining.domain.model.AdaptationStreamEvent
@@ -119,6 +120,15 @@ class CatalogAndDomainSerializationTest {
             )
         val encodedCheckIn = json.encodeToString(CheckInEntry.serializer(), checkIn)
         assertEquals(checkIn, json.decodeFromString(CheckInEntry.serializer(), encodedCheckIn))
+
+        val context =
+            ActiveAdaptationContext(
+                summary = "Swapped bench press for pec deck fly.",
+                detectedConstraints = listOf("elbow_pain"),
+                substitutionCount = 1,
+            )
+        val encodedContext = json.encodeToString(ActiveAdaptationContext.serializer(), context)
+        assertEquals(context, json.decodeFromString(ActiveAdaptationContext.serializer(), encodedContext))
     }
 
     @Test
