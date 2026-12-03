@@ -4,7 +4,9 @@ import SwiftUI
 @main
 struct iOSApp: App {
     init() {
-        ComposeIosBootstrap.shared.startWithDefaultEngine()
+        ComposeIosBootstrap.shared.start(
+            localAssessmentEngine: SwiftLocalAssessmentEngine()
+        )
     }
 
     var body: some Scene {

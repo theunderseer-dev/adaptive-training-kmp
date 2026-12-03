@@ -10,6 +10,7 @@
 		AA0000000000000000000001 /* iOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000011 /* iOSApp.swift */; };
 		AA0000000000000000000002 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000012 /* ContentView.swift */; };
 		AA0000000000000000000003 /* OnDeviceAssessmentActor.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000013 /* OnDeviceAssessmentActor.swift */; };
+		AA0000000000000000000004 /* SwiftLocalAssessmentEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000016 /* SwiftLocalAssessmentEngine.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -17,6 +18,7 @@
 		AA0000000000000000000011 /* iOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = iOSApp.swift; sourceTree = "<group>"; };
 		AA0000000000000000000012 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		AA0000000000000000000013 /* OnDeviceAssessmentActor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnDeviceAssessmentActor.swift; sourceTree = "<group>"; };
+		AA0000000000000000000016 /* SwiftLocalAssessmentEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwiftLocalAssessmentEngine.swift; sourceTree = "<group>"; };
 		AA0000000000000000000014 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AA0000000000000000000015 /* Config.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Config.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -64,6 +66,7 @@
 			isa = PBXGroup;
 			children = (
 				AA0000000000000000000013 /* OnDeviceAssessmentActor.swift */,
+				AA0000000000000000000016 /* SwiftLocalAssessmentEngine.swift */,
 			);
 			path = AI;
 			sourceTree = "<group>";
@@ -170,6 +173,7 @@
 				AA0000000000000000000001 /* iOSApp.swift in Sources */,
 				AA0000000000000000000002 /* ContentView.swift in Sources */,
 				AA0000000000000000000003 /* OnDeviceAssessmentActor.swift in Sources */,
+				AA0000000000000000000004 /* SwiftLocalAssessmentEngine.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

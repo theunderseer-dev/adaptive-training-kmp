@@ -1,3 +1,4 @@
+import co.touchlab.skie.configuration.SuspendInterop
 import org.gradle.api.DefaultTask
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
@@ -96,4 +97,15 @@ compose.resources {
         sourceSetName = "commonMain",
         directoryProvider = syncComposeCatalog.flatMap { it.outputResourcesDir },
     )
+}
+
+skie {
+    features {
+        // LocalAssessmentEngine is implemented in Swift (SwiftLocalAssessmentEngine) and invoked from Kotlin.
+        // Disabling SKIE's extension wrapper on this protocol preserves Clang's native `assess(...) async throws`
+        // protocol witness in Swift 6 without exposing `__assess` double-underscore stubs.
+        group("com.adaptivetraining.domain.ai.LocalAssessmentEngine") {
+            SuspendInterop.Enabled(false)
+        }
+    }
 }

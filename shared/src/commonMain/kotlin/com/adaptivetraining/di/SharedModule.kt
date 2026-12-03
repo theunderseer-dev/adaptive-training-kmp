@@ -33,6 +33,7 @@ data class SharedModuleOverrides(
     val localAssessmentEngine: LocalAssessmentEngine? = null,
     val cloudAdaptationService: CloudAdaptationService? = null,
     val serverBaseUrl: String? = null,
+    val dispatcherProvider: DispatcherProvider? = null,
 )
 
 fun sharedCoreModule(
@@ -54,7 +55,7 @@ private fun Module.registerCoreAndDataBindings(
     localAssessmentEngineOverride: LocalAssessmentEngine?,
     overrides: SharedModuleOverrides,
 ) {
-    single<DispatcherProvider> { DefaultDispatcherProvider() }
+    single<DispatcherProvider> { overrides.dispatcherProvider ?: DefaultDispatcherProvider() }
     single<TimeProvider> { SystemTimeProvider() }
     single<EntryIdGenerator> { RandomEntryIdGenerator() }
     single<Json> {
