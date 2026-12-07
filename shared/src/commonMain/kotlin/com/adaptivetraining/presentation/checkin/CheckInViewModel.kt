@@ -11,6 +11,7 @@ import com.adaptivetraining.util.RandomEntryIdGenerator
 import com.adaptivetraining.util.SystemTimeProvider
 import com.adaptivetraining.util.TimeProvider
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -64,6 +65,8 @@ class CheckInViewModel(
     private val _uiState = MutableStateFlow(CheckInUiState())
     val uiState: StateFlow<CheckInUiState> = _uiState.asStateFlow()
 
+    private var historyLoadJob: Job? = null
+
     init {
         loadHistory()
     }
@@ -105,24 +108,27 @@ class CheckInViewModel(
     }
 
     private fun loadHistory() {
-        viewModelScope.launch {
-            try {
-                val history = repository.getCheckInHistory().asReversed()
-                _uiState.update { current -> current.copy(recentHistory = history) }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (ioError: IOException) {
-                _uiState.update { it.copy(errorMessage = ioError.message) }
-            } catch (serializationError: SerializationException) {
-                _uiState.update { it.copy(errorMessage = serializationError.message) }
+        historyLoadJob?.cancel()
+        historyLoadJob =
+            viewModelScope.launch {
+                try {
+                    val history = repository.getCheckInHistory().asReversed()
+                    _uiState.update { current -> current.copy(recentHistory = history) }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (ioError: IOException) {
+                    _uiState.update { it.copy(errorMessage = ioError.message) }
+                } catch (serializationError: SerializationException) {
+                    _uiState.update { it.copy(errorMessage = serializationError.message) }
+                }
             }
-        }
     }
 
     private fun submitAssessment() {
         if (_uiState.value.isAssessing) {
             return
         }
+        historyLoadJob?.cancel()
         val snapshot = _uiState.value
         val trimmedNote = snapshot.note.trim()
 
@@ -169,6 +175,8 @@ class CheckInViewModel(
                 throw cancelled
             } catch (ioError: IOException) {
                 recordCheckInError(ioError)
+            } catch (serializationError: SerializationException) {
+                recordCheckInError(serializationError)
             } catch (stateError: IllegalStateException) {
                 recordCheckInError(stateError)
             } catch (argError: IllegalArgumentException) {

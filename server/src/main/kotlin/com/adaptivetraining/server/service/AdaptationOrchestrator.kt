@@ -34,6 +34,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.util.UUID
 
@@ -45,18 +46,22 @@ class AdaptationOrchestrator(
     private val dispatchers: DispatcherProvider,
     private val requestTimeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS,
 ) {
+    private val logger = LoggerFactory.getLogger(AdaptationOrchestrator::class.java)
     private val catalogMutex = Mutex()
+
+    @Volatile
     private var cachedCatalog: List<Exercise>? = null
 
     fun adaptPlanStream(request: PlanAdaptationRequest): Flow<AdaptationStreamEvent> =
         channelFlow {
             val normalizedConstraint = request.userConstraint.trim()
-            if (normalizedConstraint.isEmpty()) {
+            val validationError = validateRequestBounds(normalizedConstraint, request.currentPlan)
+            if (validationError != null) {
                 send(
                     AdaptationStreamEvent.Failed(
                         AdaptationErrorPayload(
                             code = AdaptationErrorCode.INVALID_REQUEST,
-                            message = "userConstraint must not be blank.",
+                            message = validationError,
                             retryable = false,
                         ),
                     ),
@@ -332,7 +337,7 @@ class AdaptationOrchestrator(
         AdaptationStreamEvent.Failed(
             AdaptationErrorPayload(
                 code = AdaptationErrorCode.MISSING_API_KEY,
-                message = message ?: "GEMINI_API_KEY is not configured.",
+                message = "Server AI credentials are not configured.",
                 retryable = false,
             ),
         )
@@ -346,16 +351,17 @@ class AdaptationOrchestrator(
             ),
         )
 
-    private fun upstreamFailedEvent(cause: Throwable): AdaptationStreamEvent.Failed =
-        AdaptationStreamEvent.Failed(
+    private fun upstreamFailedEvent(cause: Throwable): AdaptationStreamEvent.Failed {
+        val safeSummary = redactSecrets(cause.message ?: cause::class.simpleName.orEmpty())
+        logger.warn("Upstream Cloud AI failure ({}): {}", cause::class.simpleName, safeSummary)
+        return AdaptationStreamEvent.Failed(
             AdaptationErrorPayload(
                 code = AdaptationErrorCode.UPSTREAM_UNAVAILABLE,
-                message =
-                    "Cloud AI service is temporarily unavailable: " +
-                        (cause.message ?: cause::class.simpleName.orEmpty()),
+                message = "Cloud AI service is temporarily unavailable. Please try again shortly.",
                 retryable = true,
             ),
         )
+    }
 
     private suspend fun loadCatalog(): List<Exercise> {
         cachedCatalog?.let { return it }
@@ -385,14 +391,35 @@ class AdaptationOrchestrator(
         ) : ValidatedAttemptOutcome
     }
 
+    private fun validateRequestBounds(
+        normalizedConstraint: String,
+        currentPlan: WeeklyPlan?,
+    ): String? =
+        when {
+            normalizedConstraint.isEmpty() -> "userConstraint must not be blank."
+            normalizedConstraint.length > MAX_CONSTRAINT_LENGTH ->
+                "userConstraint exceeds maximum length of $MAX_CONSTRAINT_LENGTH characters."
+            currentPlan != null && currentPlan.days.size > MAX_PLAN_DAYS ->
+                "currentPlan exceeds maximum of $MAX_PLAN_DAYS days."
+            currentPlan != null && currentPlan.days.sumOf { it.items.size } > MAX_PLAN_ITEMS ->
+                "currentPlan exceeds maximum of $MAX_PLAN_ITEMS scheduled items."
+            else -> null
+        }
+
     companion object {
         const val DEFAULT_REQUEST_TIMEOUT_MS = 90_000L
+        const val MAX_CONSTRAINT_LENGTH = 1_000
+        const val MAX_PLAN_DAYS = 14
+        const val MAX_PLAN_ITEMS = 100
         const val MAX_RETRIES = 1
         private const val NANOS_PER_MILLI = 1_000_000L
+        private val SECRET_QUERY_REGEX = Regex("([?&]key=)[^&\\s\\]]+", RegexOption.IGNORE_CASE)
         private val OrchestratorJson =
             Json {
                 ignoreUnknownKeys = true
                 encodeDefaults = true
             }
+
+        internal fun redactSecrets(rawText: String): String = SECRET_QUERY_REGEX.replace(rawText, "\$1<REDACTED>")
     }
 }

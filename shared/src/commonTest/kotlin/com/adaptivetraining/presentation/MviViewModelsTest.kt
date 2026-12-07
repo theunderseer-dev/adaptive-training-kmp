@@ -206,6 +206,31 @@ class MviViewModelsTest {
             assertNull(highState.suggestedAdaptationPrompt)
         }
 
+    @Test
+    fun adaptViewModelTransitionsToErrorWhenStreamClosesAtEofWithoutTerminalEvent() =
+        runTest {
+            val testDispatcher = UnconfinedTestDispatcher(testScheduler)
+            Dispatchers.setMain(testDispatcher)
+            val dispatchers = TestDispatcherProvider(testDispatcher)
+            val repository = createTestRepository(dispatchers)
+            val incompleteStreamService =
+                CloudAdaptationService {
+                    flowOf(
+                        AdaptationStreamEvent.Status("analyzing", "Starting..."),
+                        AdaptationStreamEvent.RationaleChunk("Partial rationale"),
+                    )
+                }
+            val adaptViewModel = createAdaptViewModel(repository, dispatchers, incompleteStreamService)
+
+            adaptViewModel.onIntent(AdaptPlanIntent.UpdateConstraintInput("Right elbow hurts"))
+            adaptViewModel.onIntent(AdaptPlanIntent.SubmitAdaptation)
+
+            val state = adaptViewModel.uiState.value
+            assertEquals(AdaptStep.ERROR, state.step)
+            assertTrue(state.isRetryableError)
+            assertTrue(state.errorMessage.orEmpty().contains("ended unexpectedly"))
+        }
+
     private fun buildElbowSafeDiff(): PlanAdaptationDiff =
         PlanAdaptationDiff(
             summary = "Replaced elbow-loaded horizontal press with Pec Deck Machine Fly.",

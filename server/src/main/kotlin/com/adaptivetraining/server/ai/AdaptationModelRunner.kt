@@ -59,7 +59,13 @@ class KoogGeminiModelRunner(
     private val apiKeyProvider: () -> String? = { System.getenv(GEMINI_API_KEY_ENV) },
     private val modelIdOverride: String? = System.getenv(GEMINI_MODEL_ENV),
     private val requestTimeoutMs: Long = DEFAULT_MODEL_TIMEOUT_MS,
-) : AdaptationModelRunner {
+) : AdaptationModelRunner,
+    AutoCloseable {
+    private val clientLock = Any()
+    private var isClosed = false
+    private var cachedApiKey: String? = null
+    private var cachedClient: GoogleLLMClient? = null
+
     override suspend fun generateAdaptation(
         input: AdaptationGenerationInput,
         onProgress: suspend (AdaptationStreamEvent) -> Unit,
@@ -68,23 +74,45 @@ class KoogGeminiModelRunner(
             apiKeyProvider()?.trim()?.takeIf(String::isNotEmpty)
                 ?: throw MissingGeminiApiKeyException()
 
-        val clientSettings =
-            GoogleClientSettings(
-                timeoutConfig =
-                    ConnectionTimeoutConfig(
-                        requestTimeoutMillis = requestTimeoutMs,
-                        connectTimeoutMillis = CONNECT_TIMEOUT_MS,
-                        socketTimeoutMillis = requestTimeoutMs,
-                    ),
-            )
+        val googleClient = getOrCreateClient(apiKey)
+        return runWithCapacityFallback(
+            googleClient = googleClient,
+            input = input,
+            onProgress = onProgress,
+        )
+    }
 
-        return GoogleLLMClient(apiKey = apiKey, settings = clientSettings).use { googleClient ->
-            runWithCapacityFallback(
-                googleClient = googleClient,
-                input = input,
-                onProgress = onProgress,
-            )
+    private fun getOrCreateClient(apiKey: String): GoogleLLMClient =
+        synchronized(clientLock) {
+            check(!isClosed) { "KoogGeminiModelRunner has already been closed." }
+            val existing = cachedClient
+            if (existing != null && cachedApiKey == apiKey) {
+                return existing
+            }
+            existing?.close()
+            val clientSettings =
+                GoogleClientSettings(
+                    timeoutConfig =
+                        ConnectionTimeoutConfig(
+                            requestTimeoutMillis = requestTimeoutMs,
+                            connectTimeoutMillis = CONNECT_TIMEOUT_MS,
+                            socketTimeoutMillis = requestTimeoutMs,
+                        ),
+                )
+            GoogleLLMClient(apiKey = apiKey, settings = clientSettings).also { created ->
+                cachedApiKey = apiKey
+                cachedClient = created
+            }
         }
+
+    override fun close() {
+        val clientToClose =
+            synchronized(clientLock) {
+                isClosed = true
+                cachedApiKey = null
+                cachedClient.also { cachedClient = null }
+            }
+        clientToClose?.close()
     }
 
     private suspend fun runWithCapacityFallback(

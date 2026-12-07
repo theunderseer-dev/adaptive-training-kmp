@@ -19,6 +19,7 @@ import com.adaptivetraining.server.ai.GetCurrentPlanArgs
 import com.adaptivetraining.server.ai.GetCurrentPlanTool
 import com.adaptivetraining.server.ai.KoogGeminiModelRunner
 import com.adaptivetraining.server.ai.ModelGenerationOutput
+import com.adaptivetraining.server.service.AdaptationOrchestrator
 import com.adaptivetraining.server.telemetry.AiTelemetryLogger
 import com.adaptivetraining.util.DefaultDispatcherProvider
 import io.ktor.client.request.post
@@ -270,6 +271,86 @@ class AdaptationRoutesAndResilienceTest {
             assertEquals(AdaptationErrorCode.MISSING_API_KEY, error.code)
             assertEquals("gemini-3.8-flash", KoogGeminiModelRunner.resolveGeminiModel(null).id)
             assertEquals("gemini-4-hydrogen", KoogGeminiModelRunner.resolveGeminiModel("gemini-4-hydrogen").id)
+        }
+
+    @Test
+    fun `upstream errors redact api key urls`() =
+        testApplication {
+            val leakyRunner =
+                AdaptationModelRunner { _, _ ->
+                    throw IllegalStateException(
+                        "Request timeout [url=https://generativelanguage.googleapis.com/v1beta?key=AIzaSecret123]",
+                    )
+                }
+
+            application {
+                configureServerModule(modelRunnerOverride = leakyRunner)
+            }
+
+            val upstreamResponse =
+                client.post("/api/adapt") {
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            PlanAdaptationRequest.serializer(),
+                            PlanAdaptationRequest(userConstraint = "elbow pain"),
+                        ),
+                    )
+                }
+            assertEquals(HttpStatusCode.ServiceUnavailable, upstreamResponse.status)
+            val upstreamError =
+                json.decodeFromString(AdaptationErrorPayload.serializer(), upstreamResponse.bodyAsText())
+            assertEquals(AdaptationErrorCode.UPSTREAM_UNAVAILABLE, upstreamError.code)
+            assertTrue(!upstreamError.message.contains("AIzaSecret123"))
+            assertEquals(
+                "url=https://example.com?key=<REDACTED>&alt=json",
+                AdaptationOrchestrator.redactSecrets("url=https://example.com?key=AIzaSecret123&alt=json"),
+            )
+        }
+
+    @Test
+    fun `oversized constraint and oversized plan return 400 invalid request`() =
+        testApplication {
+            application {
+                configureServerModule(apiKeyProvider = { null })
+            }
+
+            val oversizedConstraint = "a".repeat(AdaptationOrchestrator.MAX_CONSTRAINT_LENGTH + 1)
+            val badRequestResponse =
+                client.post("/api/adapt") {
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            PlanAdaptationRequest.serializer(),
+                            PlanAdaptationRequest(userConstraint = oversizedConstraint),
+                        ),
+                    )
+                }
+            assertEquals(HttpStatusCode.BadRequest, badRequestResponse.status)
+            val badError =
+                json.decodeFromString(AdaptationErrorPayload.serializer(), badRequestResponse.bodyAsText())
+            assertEquals(AdaptationErrorCode.INVALID_REQUEST, badError.code)
+
+            val oversizedPlan =
+                WeeklyPlan(
+                    id = "too_many_days",
+                    weekLabel = "Week",
+                    days =
+                        List(AdaptationOrchestrator.MAX_PLAN_DAYS + 1) { index ->
+                            WorkoutDay("Day$index", "Title", listOf(WorkoutItem("dead_bug", 3, "10")))
+                        },
+                )
+            val badPlanResponse =
+                client.post("/api/adapt") {
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            PlanAdaptationRequest.serializer(),
+                            PlanAdaptationRequest(userConstraint = "elbow pain", currentPlan = oversizedPlan),
+                        ),
+                    )
+                }
+            assertEquals(HttpStatusCode.BadRequest, badPlanResponse.status)
         }
 
     private fun createRetryCapturingRunner(

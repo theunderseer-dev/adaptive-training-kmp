@@ -22,6 +22,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlin.concurrent.Volatile
 
 class SettingsWorkoutRepository(
     private val settings: Settings,
@@ -33,7 +34,10 @@ class SettingsWorkoutRepository(
     private val planMutex = Mutex()
     private val checkInMutex = Mutex()
 
+    @Volatile
     private var cachedCatalog: List<Exercise>? = null
+
+    @Volatile
     private var adaptationContextLoaded = false
     private val activePlanState = MutableStateFlow<WeeklyPlan?>(null)
     private val adaptationContextState = MutableStateFlow<ActiveAdaptationContext?>(null)
@@ -194,7 +198,9 @@ class SettingsWorkoutRepository(
 
     override suspend fun recordCheckIn(entry: CheckInEntry) {
         checkInMutex.withLock {
-            val updated = readCheckInsFromSettings(settings = settings, dispatchers = dispatchers, json = json) + entry
+            val updated =
+                (readCheckInsFromSettings(settings = settings, dispatchers = dispatchers, json = json) + entry)
+                    .takeLast(MAX_CHECK_IN_HISTORY)
             val encoded =
                 withContext(dispatchers.default) {
                     json.encodeToString(ListSerializer(CheckInEntry.serializer()), updated)
@@ -209,6 +215,7 @@ class SettingsWorkoutRepository(
         const val KEY_ACTIVE_WEEKLY_PLAN = "active_weekly_plan_v1"
         const val KEY_ACTIVE_ADAPTATION_CONTEXT = "active_adaptation_context_v1"
         const val KEY_CHECK_IN_HISTORY = "check_in_history_v1"
+        const val MAX_CHECK_IN_HISTORY = 50
 
         val DefaultRepositoryJson: Json =
             Json {
