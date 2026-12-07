@@ -7,10 +7,14 @@ import com.adaptivetraining.ui.resources.ComposeCatalogDataSource
 import com.adaptivetraining.util.DefaultDispatcherProvider
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.context.startKoin
+import org.koin.mp.KoinPlatformTools
 
 class AdaptiveTrainingApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        if (KoinPlatformTools.defaultContext().getOrNull() != null) {
+            return
+        }
         startKoin {
             androidContext(this@AdaptiveTrainingApplication)
             modules(

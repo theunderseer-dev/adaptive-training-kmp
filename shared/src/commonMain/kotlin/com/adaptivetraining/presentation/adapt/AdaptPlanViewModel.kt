@@ -174,6 +174,12 @@ class AdaptPlanViewModel(
                     cloudAdaptationService.streamAdaptation(request).collect { event ->
                         handleStreamEvent(event = event, catalog = catalog)
                     }
+                    if (_uiState.value.step == AdaptStep.STREAMING) {
+                        transitionToError(
+                            message = "Adaptation stream ended unexpectedly before completion.",
+                            retryable = true,
+                        )
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (ioError: IOException) {

@@ -4,6 +4,7 @@ import com.adaptivetraining.domain.model.Exercise
 import com.adaptivetraining.domain.model.ExerciseSubstitution
 import com.adaptivetraining.domain.model.PlanAdaptationDiff
 import com.adaptivetraining.domain.model.WeeklyPlan
+import com.adaptivetraining.domain.model.WorkoutDay
 import com.adaptivetraining.util.DispatcherProvider
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -31,6 +32,15 @@ sealed interface PlanValidationViolation {
             get() =
                 "Exercise '$exerciseId' at $location violates excluded contraindications: " +
                     violatedTags.joinToString(", ")
+    }
+
+    @Serializable
+    data class EmptyScheduleStructure(
+        val location: String,
+        val reason: String,
+    ) : PlanValidationViolation {
+        override val detailMessage: String
+            get() = "Invalid schedule structure at $location: $reason"
     }
 }
 
@@ -65,7 +75,23 @@ class PlanValidator(
 
             val violations =
                 buildList {
+                    if (plan.days.isEmpty()) {
+                        add(
+                            PlanValidationViolation.EmptyScheduleStructure(
+                                location = "updatedPlan.days",
+                                reason = "WeeklyPlan must contain at least one scheduled WorkoutDay.",
+                            ),
+                        )
+                    }
                     plan.days.forEach { day ->
+                        if (day.items.isEmpty()) {
+                            add(
+                                PlanValidationViolation.EmptyScheduleStructure(
+                                    location = "updatedPlan[${day.dayOfWeek}].items",
+                                    reason = "WorkoutDay '${day.dayOfWeek}' must contain at least one WorkoutItem.",
+                                ),
+                            )
+                        }
                         day.items.forEach { item ->
                             validateExerciseReference(
                                 location = "updatedPlan[${day.dayOfWeek}]",
@@ -84,6 +110,7 @@ class PlanValidator(
         diff: PlanAdaptationDiff,
         catalog: List<Exercise>,
         additionalExcludedContraindications: Set<String> = emptySet(),
+        expectedDayNames: List<String>? = null,
     ): PlanValidationResult =
         withContext(dispatchers.default) {
             val catalogById = catalog.associateBy(Exercise::id)
@@ -92,6 +119,7 @@ class PlanValidator(
                     diff.detectedConstraints + additionalExcludedContraindications,
                 )
 
+            val dayOrderViolations = validateDayOrder(diff.updatedPlan, expectedDayNames)
             val substitutionViolations =
                 validateSubstitutions(
                     substitutions = diff.substitutions,
@@ -110,8 +138,28 @@ class PlanValidator(
                     is PlanValidationResult.Invalid -> planResult.violations
                 }
 
-            (substitutionViolations + planViolations).toValidationResult()
+            (dayOrderViolations + substitutionViolations + planViolations).toValidationResult()
         }
+
+    private fun validateDayOrder(
+        updatedPlan: WeeklyPlan,
+        expectedDayNames: List<String>?,
+    ): List<PlanValidationViolation> {
+        if (expectedDayNames == null) {
+            return emptyList()
+        }
+        val actualDays = updatedPlan.days.map(WorkoutDay::dayOfWeek)
+        return if (actualDays == expectedDayNames) {
+            emptyList()
+        } else {
+            listOf(
+                PlanValidationViolation.EmptyScheduleStructure(
+                    location = "updatedPlan.days",
+                    reason = "Expected scheduled days $expectedDayNames in exact order, but got $actualDays.",
+                ),
+            )
+        }
+    }
 
     private fun validateSubstitutions(
         substitutions: List<ExerciseSubstitution>,

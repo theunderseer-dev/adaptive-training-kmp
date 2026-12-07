@@ -50,8 +50,8 @@ fun createAdaptationHttpClient(
     }
 
 private const val CONNECT_TIMEOUT_MS = 10_000L
-private const val STREAM_REQUEST_TIMEOUT_MS = 60_000L
-private const val STREAM_SOCKET_TIMEOUT_MS = 60_000L
+private const val STREAM_REQUEST_TIMEOUT_MS = 95_000L
+private const val STREAM_SOCKET_TIMEOUT_MS = 45_000L
 
 class KtorCloudAdaptationService(
     private val httpClient: HttpClient,

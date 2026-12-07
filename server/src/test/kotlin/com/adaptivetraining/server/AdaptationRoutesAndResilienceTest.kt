@@ -19,6 +19,7 @@ import com.adaptivetraining.server.ai.GetCurrentPlanArgs
 import com.adaptivetraining.server.ai.GetCurrentPlanTool
 import com.adaptivetraining.server.ai.KoogGeminiModelRunner
 import com.adaptivetraining.server.ai.ModelGenerationOutput
+import com.adaptivetraining.server.service.AdaptationOrchestrator
 import com.adaptivetraining.server.telemetry.AiTelemetryLogger
 import com.adaptivetraining.util.DefaultDispatcherProvider
 import io.ktor.client.request.post
@@ -272,6 +273,86 @@ class AdaptationRoutesAndResilienceTest {
             assertEquals("gemini-4-hydrogen", KoogGeminiModelRunner.resolveGeminiModel("gemini-4-hydrogen").id)
         }
 
+    @Test
+    fun `upstream errors redact api key urls`() =
+        testApplication {
+            val leakyRunner =
+                AdaptationModelRunner { _, _ ->
+                    throw IllegalStateException(
+                        "Request timeout [url=https://generativelanguage.googleapis.com/v1beta?key=AIzaSecret123]",
+                    )
+                }
+
+            application {
+                configureServerModule(modelRunnerOverride = leakyRunner)
+            }
+
+            val upstreamResponse =
+                client.post("/api/adapt") {
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            PlanAdaptationRequest.serializer(),
+                            PlanAdaptationRequest(userConstraint = "elbow pain"),
+                        ),
+                    )
+                }
+            assertEquals(HttpStatusCode.ServiceUnavailable, upstreamResponse.status)
+            val upstreamError =
+                json.decodeFromString(AdaptationErrorPayload.serializer(), upstreamResponse.bodyAsText())
+            assertEquals(AdaptationErrorCode.UPSTREAM_UNAVAILABLE, upstreamError.code)
+            assertTrue(!upstreamError.message.contains("AIzaSecret123"))
+            assertEquals(
+                "url=https://example.com?key=<REDACTED>&alt=json",
+                AdaptationOrchestrator.redactSecrets("url=https://example.com?key=AIzaSecret123&alt=json"),
+            )
+        }
+
+    @Test
+    fun `oversized constraint and oversized plan return 400 invalid request`() =
+        testApplication {
+            application {
+                configureServerModule(apiKeyProvider = { null })
+            }
+
+            val oversizedConstraint = "a".repeat(AdaptationOrchestrator.MAX_CONSTRAINT_LENGTH + 1)
+            val badRequestResponse =
+                client.post("/api/adapt") {
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            PlanAdaptationRequest.serializer(),
+                            PlanAdaptationRequest(userConstraint = oversizedConstraint),
+                        ),
+                    )
+                }
+            assertEquals(HttpStatusCode.BadRequest, badRequestResponse.status)
+            val badError =
+                json.decodeFromString(AdaptationErrorPayload.serializer(), badRequestResponse.bodyAsText())
+            assertEquals(AdaptationErrorCode.INVALID_REQUEST, badError.code)
+
+            val oversizedPlan =
+                WeeklyPlan(
+                    id = "too_many_days",
+                    weekLabel = "Week",
+                    days =
+                        List(AdaptationOrchestrator.MAX_PLAN_DAYS + 1) { index ->
+                            WorkoutDay("Day$index", "Title", listOf(WorkoutItem("dead_bug", 3, "10")))
+                        },
+                )
+            val badPlanResponse =
+                client.post("/api/adapt") {
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            PlanAdaptationRequest.serializer(),
+                            PlanAdaptationRequest(userConstraint = "elbow pain", currentPlan = oversizedPlan),
+                        ),
+                    )
+                }
+            assertEquals(HttpStatusCode.BadRequest, badPlanResponse.status)
+        }
+
     private fun createRetryCapturingRunner(
         callCounter: AtomicInteger,
         capturedFeedback: AtomicReference<String?>,
@@ -356,32 +437,54 @@ class AdaptationRoutesAndResilienceTest {
                         reason = "Eliminates elbow flexion stress while targeting lats.",
                     ),
                 ),
-            updatedPlan =
-                WeeklyPlan(
-                    id = "elbow_safe_plan",
-                    weekLabel = "Week 1 · Elbow-Safe Adaptation",
-                    days =
-                        listOf(
-                            WorkoutDay(
-                                dayOfWeek = "Monday",
-                                title = "Upper Push & Core",
-                                items =
-                                    listOf(
-                                        WorkoutItem("pec_deck_machine_fly", 3, "12-15"),
-                                        WorkoutItem("cable_lateral_raise_cuff", 3, "12-15"),
-                                        WorkoutItem("forearm_plank", 3, "45s"),
-                                    ),
+            updatedPlan = buildValidElbowSafePlan(),
+        )
+
+    private fun buildValidElbowSafePlan(): WeeklyPlan =
+        WeeklyPlan(
+            id = "elbow_safe_plan",
+            weekLabel = "Week 1 · Elbow-Safe Adaptation",
+            days =
+                listOf(
+                    WorkoutDay(
+                        dayOfWeek = "Monday",
+                        title = "Upper Push & Core",
+                        items =
+                            listOf(
+                                WorkoutItem("pec_deck_machine_fly", 3, "12-15"),
+                                WorkoutItem("cable_lateral_raise_cuff", 3, "12-15"),
+                                WorkoutItem("forearm_plank", 3, "45s"),
                             ),
-                            WorkoutDay(
-                                dayOfWeek = "Thursday",
-                                title = "Upper Pull",
-                                items =
-                                    listOf(
-                                        WorkoutItem("straight_arm_cable_pulldown", 4, "10-12"),
-                                        WorkoutItem("band_pull_apart", 3, "15-20"),
-                                    ),
+                    ),
+                    WorkoutDay(
+                        dayOfWeek = "Tuesday",
+                        title = "Lower Strength & Hinge",
+                        items =
+                            listOf(
+                                WorkoutItem("barbell_back_squat", 4, "6-8"),
+                                WorkoutItem("romanian_deadlift_dumbbell", 3, "8-10"),
+                                WorkoutItem("dead_bug", 3, "10/side"),
                             ),
-                        ),
+                    ),
+                    WorkoutDay(
+                        dayOfWeek = "Thursday",
+                        title = "Upper Pull",
+                        items =
+                            listOf(
+                                WorkoutItem("straight_arm_cable_pulldown", 4, "10-12"),
+                                WorkoutItem("band_pull_apart", 3, "15-20"),
+                            ),
+                    ),
+                    WorkoutDay(
+                        dayOfWeek = "Saturday",
+                        title = "Full-Body Conditioning & Mobility",
+                        items =
+                            listOf(
+                                WorkoutItem("glute_bridge_floor", 3, "12"),
+                                WorkoutItem("step_up_low_box", 3, "10/leg"),
+                                WorkoutItem("thoracic_open_book", 2, "8/side"),
+                            ),
+                    ),
                 ),
         )
 

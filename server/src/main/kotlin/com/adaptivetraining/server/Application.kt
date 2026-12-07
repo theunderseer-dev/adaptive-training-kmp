@@ -19,6 +19,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
+import io.ktor.server.application.ApplicationStopped
 import io.ktor.server.application.install
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
@@ -79,6 +80,9 @@ fun Application.configureServerModule(
                 json = jsonCodec,
                 apiKeyProvider = apiKeyProvider,
             )
+    monitor.subscribe(ApplicationStopped) {
+        (modelRunner as? AutoCloseable)?.close()
+    }
     val orchestrator =
         AdaptationOrchestrator(
             catalogDataSource = catalogSource,

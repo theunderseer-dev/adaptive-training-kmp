@@ -1,9 +1,9 @@
 # Adaptive Training KMP — Hybrid AI-Native Mobile Architecture Showcase
 
-![CI Status](https://img.shields.io/badge/CI-GitHub%20Actions-blue)
+[![CI](https://github.com/theunderseer-dev/adaptive-training-kmp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/theunderseer-dev/adaptive-training-kmp/actions/workflows/ci.yml)
 ![Kotlin Multiplatform](https://img.shields.io/badge/Kotlin%20Multiplatform-Android%20%7C%20iOS%20%7C%20JVM-7F52FF)
 ![Compose Multiplatform](https://img.shields.io/badge/Compose%20Multiplatform-Shared%20UI-4285F4)
-![Koog AI](https://img.shields.io/badge/JetBrains%20Koog-1.0%20%2B%20Gemini-000000)
+![Koog AI](https://img.shields.io/badge/JetBrains%20Koog-1.4%20%2B%20Gemini-000000)
 
 A **3-screen Vertical Slice MVP** demonstrating production **Kotlin Multiplatform (KMP)**, **Compose Multiplatform (CMP)**, idiomatic **Swift interop (SKIE + SPM)**, and **verified Hybrid Edge + Cloud AI** (on-device iOS readiness check-ins + Ktor/Koog deterministic workout adaptation).
 
@@ -24,7 +24,7 @@ A **3-screen Vertical Slice MVP** demonstrating production **Kotlin Multiplatfor
 flowchart LR
     subgraph MobileClient["Mobile Apps (iOS & Android)"]
         direction TB
-        IOS["iosApp (SwiftUI Host + SPM)<br/>Swift LocalAssessmentEngine<br/>(Apple Foundation Models / LiteRT-LM)"]
+        IOS["iosApp (SwiftUI Host)<br/>SwiftLocalAssessmentEngine<br/>(Apple FoundationModels · Actor-Isolated)"]
         CMP[":composeApp (Compose Multiplatform)<br/>3 Screens + SKIE Framework Export"]
         AND[":androidApp (Thin Android Shell)"]
         SHARED[":shared (Pure KMP: Android, iOS, JVM)<br/>MVI ViewModels · WorkoutRepository<br/>PlanValidator · @Serializable Contracts"]
@@ -72,8 +72,8 @@ AI features are treated as production software—verified continuously rather th
 * **Static Analysis & Formatting:** `ktlint` + `Detekt` enforced on every commit in GitHub Actions CI.
 * **Cross-Platform CI Matrix:** Every push compiles `:androidApp:assembleDebug`, links `:composeApp:linkDebugFrameworkIosSimulatorArm64`, and runs `:shared:jvmTest` + `:server:test`.
 * **MVI State & Persistence Tests:** Shared `ViewModel` state transitions (`Idle -> Streaming -> DiffReady -> Applied`, error recovery) tested deterministically with `kotlinx-coroutines-test`, `Turbine`, and `MapSettings`.
-* **Automated Prompt Evals (`server/src/test`):** 5–10 injury test cases (`elbow_pain`, `lower_back_strain`, `knee_pain`, `shoulder_impingement`, `wrist_pain`, and multi-constraint prompts) asserting:
-  1. Valid `PlanAdaptationDiff` JSON schema parsing.
+* **Automated Prompt Evals (`server/src/test`):** 8 injury test cases (`elbow_pain`, `lower_back_strain`, `knee_pain`, `shoulder_impingement`, `wrist_pain`, and multi-constraint / bilingual prompts) asserting:
+  1. Valid `PlanAdaptationDiff` JSON schema parsing and preserved 4-day workout schedule.
   2. **100%** of returned `exerciseId`s exist in `data/exercise_catalog.json`.
   3. **0** contraindicated exercises remain in `updatedPlan`.
 
@@ -81,23 +81,23 @@ AI features are treated as production software—verified continuously rather th
 
 ## Measured Performance & Telemetry
 
-All cloud adaptation requests pass through `AiTelemetryLogger`; on-device memory is profiled via Xcode Instruments on physical iPhone hardware.
+All cloud adaptation requests pass through `AiTelemetryLogger`; on-device memory is profiled via Xcode Instruments / Debug Memory Gauge on physical iPhone hardware.
 
 | Metric | Measured Value | Notes |
 | :--- | :--- | :--- |
-| **Cloud Time-to-First-Token (TTFT)** | `[TBD — Task 5]` ms | Avg / p95 across Prompt Eval suite via Ktor SSE |
-| **Total Adaptation Latency** | `[TBD — Task 5]` ms | Includes Koog tool calls + `PlanValidator` gate |
-| **Est. Cost per Adaptation** | `$[TBD — Task 5]` | Google Gemini API (prompt + completion tokens) |
-| **Validation Self-Correction Rate** | `[TBD — Task 5]` % | Bounded max-1 retry triggers across eval suite |
-| **Prompt Eval Pass Rate** | `[TBD — Task 5]` / `[TBD]` | 0 hallucinated IDs, 0 contraindication violations |
-| **iOS On-Device Inference RAM** | `[TBD — Task 5]` MB | Peak footprint on physical iPhone in Airplane Mode |
+| **Cloud Time-to-First-Token (TTFT)** | **3,347 ms** avg / **4,156 ms** p95 | 8-scenario Prompt Eval suite via Ktor SSE (includes capacity fallback to `gemini-3.5-flash-lite`) |
+| **Total Adaptation Latency** | **9,133 ms** avg / **12,184 ms** p95 | Includes Koog tool calls, `PlanValidator` gate, and bounded 1x retry when triggered |
+| **Est. Cost per Adaptation** | **\$0.008551** avg (**\$0.068411** / 8 runs) | Avg 5,571 prompt + 2,752 completion tokens per request |
+| **Validation Self-Correction Rate** | **75.0%** (6 / 8 requests) | Bounded max-1 retry with pattern-matched safe replacements; 100% passed final gate |
+| **Prompt Eval Pass Rate** | **8 / 8** (100%) | 0 hallucinated IDs, 0 contraindication violations, 4/4 days preserved |
+| **iOS On-Device Inference RAM** | `[Pending Hardware Gauge]` MB | Peak footprint on physical iPhone in Airplane Mode |
 
 ---
 
 ## Local Setup & Verification Commands
 
 ### Prerequisites
-* JDK 17+, Android Studio / IntelliJ IDEA (KMP plugin)
+* **JDK 21** (required for Kotlin/JVM 21 and Android AGP 9), Android Studio / IntelliJ IDEA (KMP plugin)
 * macOS + Xcode (for iOS builds and physical iPhone deployment)
 * Google AI Studio API key (`GEMINI_API_KEY`) for live `:server` runs
 
@@ -129,8 +129,8 @@ export GEMINI_API_KEY="your-api-key-here"
 ```
 
 ### 3. Run on Physical iPhone
-1. Open `iosApp/iosApp.xcodeproj` in Xcode.
-2. Select your Apple Developer signing team and physical iPhone target.
+1. Create a gitignored `iosApp/Configuration/Config.local.xcconfig` overriding `TEAM_ID` (your Apple Developer Team ID) and `SERVER_BASE_URL` (e.g., `http:/$()/192.168.1.100:8080` for local Wi-Fi testing against `:server:run`).
+2. Open `iosApp/iosApp.xcodeproj` in Xcode and select your physical iPhone target.
 3. Press `Cmd + R` to deploy and test both Cloud Adaptation and Airplane Mode Quick Check-in.
 
 ---

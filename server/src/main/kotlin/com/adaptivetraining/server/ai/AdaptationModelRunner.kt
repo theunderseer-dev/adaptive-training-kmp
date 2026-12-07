@@ -23,6 +23,7 @@ import com.adaptivetraining.domain.model.PlanAdaptationDiff
 import com.adaptivetraining.domain.model.WeeklyPlan
 import com.adaptivetraining.util.DispatcherProvider
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.serialization.json.Json
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -58,7 +59,13 @@ class KoogGeminiModelRunner(
     private val apiKeyProvider: () -> String? = { System.getenv(GEMINI_API_KEY_ENV) },
     private val modelIdOverride: String? = System.getenv(GEMINI_MODEL_ENV),
     private val requestTimeoutMs: Long = DEFAULT_MODEL_TIMEOUT_MS,
-) : AdaptationModelRunner {
+) : AdaptationModelRunner,
+    AutoCloseable {
+    private val clientLock = Any()
+    private var isClosed = false
+    private var cachedApiKey: String? = null
+    private var cachedClient: GoogleLLMClient? = null
+
     override suspend fun generateAdaptation(
         input: AdaptationGenerationInput,
         onProgress: suspend (AdaptationStreamEvent) -> Unit,
@@ -67,23 +74,45 @@ class KoogGeminiModelRunner(
             apiKeyProvider()?.trim()?.takeIf(String::isNotEmpty)
                 ?: throw MissingGeminiApiKeyException()
 
-        val clientSettings =
-            GoogleClientSettings(
-                timeoutConfig =
-                    ConnectionTimeoutConfig(
-                        requestTimeoutMillis = requestTimeoutMs,
-                        connectTimeoutMillis = CONNECT_TIMEOUT_MS,
-                        socketTimeoutMillis = requestTimeoutMs,
-                    ),
-            )
+        val googleClient = getOrCreateClient(apiKey)
+        return runWithCapacityFallback(
+            googleClient = googleClient,
+            input = input,
+            onProgress = onProgress,
+        )
+    }
 
-        return GoogleLLMClient(apiKey = apiKey, settings = clientSettings).use { googleClient ->
-            runWithCapacityFallback(
-                googleClient = googleClient,
-                input = input,
-                onProgress = onProgress,
-            )
+    private fun getOrCreateClient(apiKey: String): GoogleLLMClient =
+        synchronized(clientLock) {
+            check(!isClosed) { "KoogGeminiModelRunner has already been closed." }
+            val existing = cachedClient
+            if (existing != null && cachedApiKey == apiKey) {
+                return existing
+            }
+            existing?.close()
+            val clientSettings =
+                GoogleClientSettings(
+                    timeoutConfig =
+                        ConnectionTimeoutConfig(
+                            requestTimeoutMillis = requestTimeoutMs,
+                            connectTimeoutMillis = CONNECT_TIMEOUT_MS,
+                            socketTimeoutMillis = requestTimeoutMs,
+                        ),
+                )
+            GoogleLLMClient(apiKey = apiKey, settings = clientSettings).also { created ->
+                cachedApiKey = apiKey
+                cachedClient = created
+            }
         }
+
+    override fun close() {
+        val clientToClose =
+            synchronized(clientLock) {
+                isClosed = true
+                cachedApiKey = null
+                cachedClient.also { cachedClient = null }
+            }
+        clientToClose?.close()
     }
 
     private suspend fun runWithCapacityFallback(
@@ -91,18 +120,21 @@ class KoogGeminiModelRunner(
         input: AdaptationGenerationInput,
         onProgress: suspend (AdaptationStreamEvent) -> Unit,
     ): ModelGenerationOutput {
-        val candidates = resolveCandidateModels(modelIdOverride)
+        val baseCandidates = resolveCandidateModels(modelIdOverride)
+        val attemptPlan = List(CAPACITY_FALLBACK_PASSES) { baseCandidates }.flatten()
         var lastFailure: Throwable? = null
 
-        for ((index, candidateModel) in candidates.withIndex()) {
+        for ((index, candidateModel) in attemptPlan.withIndex()) {
             val attempt = tryCandidateModel(googleClient, candidateModel, input, onProgress)
             attempt.onSuccess { return it }
             val error = attempt.exceptionOrNull() ?: IllegalStateException("Model execution failed.")
             lastFailure = error
-            if (!isTransientCapacityError(error) || index == candidates.lastIndex) {
+            if (!isTransientCapacityError(error) || index == attemptPlan.lastIndex) {
                 throw error
             }
-            notifyFallback(nextModelId = candidates[index + 1].id, onProgress = onProgress)
+            val passNumber = (index / baseCandidates.size) + 1
+            notifyFallback(nextModelId = attemptPlan[index + 1].id, onProgress = onProgress)
+            delay(CAPACITY_BACKOFF_BASE_MS * passNumber)
         }
 
         lastFailure?.let { throw it }
@@ -130,6 +162,8 @@ class KoogGeminiModelRunner(
             Result.failure(clientError)
         } catch (agentError: AIAgentException) {
             Result.failure(agentError)
+        } catch (argError: IllegalArgumentException) {
+            Result.failure(argError)
         }
 
     private suspend fun notifyFallback(
@@ -182,7 +216,8 @@ class KoogGeminiModelRunner(
                 )
             }
 
-        val diff = agent.run(buildUserPrompt(input.userConstraint, input.validationFeedback))
+        val activePlanJson = json.encodeToString(WeeklyPlan.serializer(), input.activePlan)
+        val diff = agent.run(buildUserPrompt(input.userConstraint, activePlanJson, input.validationFeedback))
         val recordedTtft = firstEventMillis.get().takeIf { it >= 0L }
 
         return ModelGenerationOutput(
@@ -274,14 +309,16 @@ class KoogGeminiModelRunner(
             listOf(
                 DEFAULT_GEMINI_MODEL_ID,
                 "gemini-3.5-flash-lite",
-                "gemini-4-hydrogen",
+                "gemini-2.5-flash-lite",
             )
-        private const val DEFAULT_MODEL_TIMEOUT_MS = 45_000L
+        private const val DEFAULT_MODEL_TIMEOUT_MS = 25_000L
         private const val CONNECT_TIMEOUT_MS = 10_000L
         private const val NANOS_PER_MILLI = 1_000_000L
         private const val UNSET_LATENCY = -1L
         private const val MAX_AGENT_ITERATIONS = 40
         private const val STRUCTURE_FIX_RETRIES = 1
+        private const val CAPACITY_FALLBACK_PASSES = 2
+        private const val CAPACITY_BACKOFF_BASE_MS = 1_200L
 
         fun resolveGeminiModel(modelIdOverride: String?): LLModel {
             val targetModelId =
@@ -313,7 +350,9 @@ class KoogGeminiModelRunner(
                 fullText.contains("429") ||
                 fullText.contains("high demand") ||
                 fullText.contains("unavailable") ||
-                fullText.contains("resource_exhausted")
+                fullText.contains("resource_exhausted") ||
+                fullText.contains("timeout") ||
+                fullText.contains("timed out")
         }
 
         fun buildSystemPrompt(catalog: List<Exercise>): String {
@@ -336,13 +375,19 @@ class KoogGeminiModelRunner(
                 appendLine()
                 appendLine("MANDATORY PROTOCOL:")
                 appendLine("1. Call `getCurrentPlan` once to inspect every scheduled day and exerciseId.")
-                appendLine("2. Map the complaint to tags from [$knownContraindications] in `detectedConstraints`.")
+                appendLine(
+                    "2. Map ONLY the injury/pain areas explicitly mentioned in the user's complaint to tags from " +
+                        "[$knownContraindications] in `detectedConstraints` (do NOT add unmentioned joint tags).",
+                )
                 appendLine(
                     "3. Call `findSafeAlternatives` ONCE with `excludedContraindications` and `targetPattern = \"\"`.",
                 )
                 appendLine(
-                    "4. Check EVERY scheduled exercise across all 4 days against the Catalog Reference below. " +
-                        "Any exercise carrying ANY tag from `detectedConstraints` MUST be replaced.",
+                    "4. Check EVERY scheduled exercise across ALL 4 days (Monday, Tuesday, Thursday, Saturday) " +
+                        "against the Catalog Reference below. Lower-body and full-body lifts (e.g., " +
+                        "`romanian_deadlift_dumbbell`, `conventional_deadlift`, `goblet_squat`, " +
+                        "`barbell_back_squat`) also carry tags like `wrist_pain`, `elbow_pain`, or " +
+                        "`shoulder_impingement` — replace EVERY match.",
                 )
                 appendLine(
                     "5. Even if asked to preserve a muscle group (e.g., shoulders), NEVER keep a contraindicated " +
@@ -350,8 +395,13 @@ class KoogGeminiModelRunner(
                         "`cable_lateral_raise_cuff` for `elbow_pain`).",
                 )
                 appendLine(
-                    "6. NEVER invent an exerciseId. Every exerciseId in `substitutions` and `updatedPlan` MUST " +
-                        "exist in the Catalog Reference with ZERO excluded contraindications.",
+                    "6. NEVER invent an exerciseId and NEVER pick a replacement from CATALOG REFERENCE that carries " +
+                        "any tag from `detectedConstraints`. Every replacement exerciseId MUST appear in the " +
+                        "`findSafeAlternatives` tool result.",
+                )
+                appendLine(
+                    "7. Preserve all 4 scheduled training days from `getCurrentPlan` in `updatedPlan` with " +
+                        "non-empty exercise items, recording every changed exercise in `substitutions`.",
                 )
                 appendLine()
                 appendLine("CATALOG REFERENCE:")
@@ -361,21 +411,25 @@ class KoogGeminiModelRunner(
 
         fun buildUserPrompt(
             userConstraint: String,
+            activePlanJson: String,
             validationFeedback: String?,
         ): String =
-            if (validationFeedback.isNullOrBlank()) {
-                "User constraint: ${userConstraint.trim()}"
-            } else {
-                buildString {
-                    appendLine("User constraint: ${userConstraint.trim()}")
+            buildString {
+                appendLine("User constraint: ${userConstraint.trim()}")
+                appendLine()
+                appendLine("ACTIVE WEEKLY PLAN (keep exact `dayOfWeek` names and order):")
+                appendLine(activePlanJson)
+                if (!validationFeedback.isNullOrBlank()) {
                     appendLine()
                     appendLine("CRITICAL SELF-CORRECTION REQUIRED:")
                     appendLine("Your previous PlanAdaptationDiff failed deterministic safety validation:")
                     appendLine(validationFeedback)
                     appendLine()
                     append(
-                        "Remove EVERY exercise named above from `updatedPlan` and replace it with an exercise " +
-                            "from `findSafeAlternatives` that has ZERO tags from `detectedConstraints`.",
+                        "Fix EVERY violation listed above across all 4 days (including Tuesday and Saturday): " +
+                            "preserve the exact `dayOfWeek` list from ACTIVE WEEKLY PLAN and replace every " +
+                            "contraindicated or unknown exercise with one of the VERIFIED SAFE REPLACEMENTS above " +
+                            "(or from `findSafeAlternatives`) that has ZERO tags from `detectedConstraints`.",
                     )
                 }
             }

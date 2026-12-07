@@ -7,6 +7,7 @@ import com.adaptivetraining.domain.fixture.DefaultWeeklyPlanFixture
 import com.adaptivetraining.domain.model.ActiveAdaptationContext
 import com.adaptivetraining.domain.model.CheckInEntry
 import com.adaptivetraining.domain.model.ExerciseSubstitution
+import com.adaptivetraining.domain.model.LocalAssessmentResult
 import com.adaptivetraining.domain.model.PlanAdaptationDiff
 import com.adaptivetraining.domain.model.ReadinessLevel
 import com.adaptivetraining.domain.model.WeeklyPlan
@@ -212,5 +213,41 @@ class SettingsWorkoutRepositoryTest {
             restartedRepo.resetToDefaultPlan()
             assertNull(restartedRepo.getAdaptationContext())
             assertEquals(DefaultWeeklyPlanFixture.DEFAULT_PLAN_ID, restartedRepo.getActivePlan().id)
+        }
+
+    @Test
+    fun recordCheckInCapsPersistedHistoryAtMaxEntries() =
+        runTest {
+            val dispatchers = TestDispatcherProvider(UnconfinedTestDispatcher(testScheduler))
+            val repository =
+                SettingsWorkoutRepository(
+                    settings = MapSettings(),
+                    catalogDataSource = BundledCatalogDataSource(dispatchers),
+                    dispatchers = dispatchers,
+                )
+            val totalEntries = SettingsWorkoutRepository.MAX_CHECK_IN_HISTORY + 5
+
+            repeat(totalEntries) { index ->
+                repository.recordCheckIn(
+                    CheckInEntry(
+                        id = "entry_$index",
+                        recordedAtEpochMs = 1_764_500_000_000L + index,
+                        painScore = 2,
+                        fatigueScore = 3,
+                        note = "Session $index",
+                        assessment =
+                            LocalAssessmentResult(
+                                readinessLevel = ReadinessLevel.HIGH,
+                                shortAdvice = "Ready",
+                                recommendCloudAdaptation = false,
+                            ),
+                    ),
+                )
+            }
+
+            val history = repository.getCheckInHistory()
+            assertEquals(SettingsWorkoutRepository.MAX_CHECK_IN_HISTORY, history.size)
+            assertEquals("entry_5", history.first().id)
+            assertEquals("entry_${totalEntries - 1}", history.last().id)
         }
 }

@@ -66,6 +66,12 @@ fun CheckInScreen(
             )
         }
 
+        uiState.errorMessage?.let { error ->
+            item(key = "checkin_error") {
+                CheckInErrorCard(error = error)
+            }
+        }
+
         uiState.latestAssessment?.let { assessment ->
             item(key = "checkin_result") {
                 AssessmentResultCard(
@@ -91,6 +97,21 @@ fun CheckInScreen(
                 CheckInHistoryRow(entry = entry)
             }
         }
+    }
+}
+
+@Composable
+private fun CheckInErrorCard(error: String) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = AdaptivePalette.AccentAlertBg),
+    ) {
+        Text(
+            text = error,
+            style = MaterialTheme.typography.bodySmall,
+            color = AdaptivePalette.AccentAlertText,
+            modifier = Modifier.padding(14.dp),
+        )
     }
 }
 
