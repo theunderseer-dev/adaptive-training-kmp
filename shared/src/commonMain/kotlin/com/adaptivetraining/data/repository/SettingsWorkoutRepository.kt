@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlin.concurrent.Volatile
@@ -39,6 +40,9 @@ class SettingsWorkoutRepository(
 
     @Volatile
     private var adaptationContextLoaded = false
+
+    @Volatile
+    private var cachedCheckIns: List<CheckInEntry>? = null
     private val activePlanState = MutableStateFlow<WeeklyPlan?>(null)
     private val adaptationContextState = MutableStateFlow<ActiveAdaptationContext?>(null)
 
@@ -98,18 +102,14 @@ class SettingsWorkoutRepository(
         activePlanState.value?.let { return it }
         return planMutex.withLock {
             activePlanState.value?.let { return@withLock it }
-            val rawPlan =
-                withContext(dispatchers.io) {
-                    settings.getStringOrNull(KEY_ACTIVE_WEEKLY_PLAN)
-                }
             val loadedPlan =
-                if (rawPlan.isNullOrBlank()) {
-                    DefaultWeeklyPlanFixture.create()
-                } else {
-                    withContext(dispatchers.default) {
-                        json.decodeFromString(WeeklyPlan.serializer(), rawPlan)
-                    }
-                }
+                readOrRecoverSetting(
+                    settings = settings,
+                    dispatchers = dispatchers,
+                    key = KEY_ACTIVE_WEEKLY_PLAN,
+                    fallback = { DefaultWeeklyPlanFixture.create() },
+                    decode = { raw -> json.decodeFromString(WeeklyPlan.serializer(), raw) },
+                )
             activePlanState.update { loadedPlan }
             loadedPlan
         }
@@ -123,18 +123,14 @@ class SettingsWorkoutRepository(
             if (adaptationContextLoaded) {
                 return@withLock adaptationContextState.value
             }
-            val rawContext =
-                withContext(dispatchers.io) {
-                    settings.getStringOrNull(KEY_ACTIVE_ADAPTATION_CONTEXT)
-                }
             val loadedContext =
-                if (rawContext.isNullOrBlank()) {
-                    null
-                } else {
-                    withContext(dispatchers.default) {
-                        json.decodeFromString(ActiveAdaptationContext.serializer(), rawContext)
-                    }
-                }
+                readOrRecoverSetting(
+                    settings = settings,
+                    dispatchers = dispatchers,
+                    key = KEY_ACTIVE_ADAPTATION_CONTEXT,
+                    fallback = { null },
+                    decode = { raw -> json.decodeFromString(ActiveAdaptationContext.serializer(), raw) },
+                )
             adaptationContextState.update { loadedContext }
             adaptationContextLoaded = true
             loadedContext
@@ -191,16 +187,39 @@ class SettingsWorkoutRepository(
         return defaultPlan
     }
 
-    override suspend fun getCheckInHistory(): List<CheckInEntry> =
-        checkInMutex.withLock {
-            readCheckInsFromSettings(settings = settings, dispatchers = dispatchers, json = json)
+    override suspend fun getCheckInHistory(): List<CheckInEntry> {
+        cachedCheckIns?.let { return it }
+        return checkInMutex.withLock {
+            cachedCheckIns?.let { return@withLock it }
+            val loaded =
+                readOrRecoverSetting(
+                    settings = settings,
+                    dispatchers = dispatchers,
+                    key = KEY_CHECK_IN_HISTORY,
+                    fallback = { emptyList() },
+                    decode = { raw ->
+                        json.decodeFromString(ListSerializer(CheckInEntry.serializer()), raw)
+                    },
+                )
+            cachedCheckIns = loaded
+            loaded
         }
+    }
 
     override suspend fun recordCheckIn(entry: CheckInEntry) {
         checkInMutex.withLock {
-            val updated =
-                (readCheckInsFromSettings(settings = settings, dispatchers = dispatchers, json = json) + entry)
-                    .takeLast(MAX_CHECK_IN_HISTORY)
+            val current =
+                cachedCheckIns
+                    ?: readOrRecoverSetting(
+                        settings = settings,
+                        dispatchers = dispatchers,
+                        key = KEY_CHECK_IN_HISTORY,
+                        fallback = { emptyList() },
+                        decode = { raw ->
+                            json.decodeFromString(ListSerializer(CheckInEntry.serializer()), raw)
+                        },
+                    )
+            val updated = (current + entry).takeLast(MAX_CHECK_IN_HISTORY)
             val encoded =
                 withContext(dispatchers.default) {
                     json.encodeToString(ListSerializer(CheckInEntry.serializer()), updated)
@@ -208,6 +227,7 @@ class SettingsWorkoutRepository(
             withContext(dispatchers.io) {
                 settings.putString(KEY_CHECK_IN_HISTORY, encoded)
             }
+            cachedCheckIns = updated
         }
     }
 
@@ -225,19 +245,33 @@ class SettingsWorkoutRepository(
     }
 }
 
-private suspend fun readCheckInsFromSettings(
+private suspend fun <T> readOrRecoverSetting(
     settings: Settings,
     dispatchers: DispatcherProvider,
-    json: Json,
-): List<CheckInEntry> {
-    val rawHistory =
+    key: String,
+    fallback: () -> T,
+    decode: (String) -> T,
+): T {
+    val rawValue =
         withContext(dispatchers.io) {
-            settings.getStringOrNull(SettingsWorkoutRepository.KEY_CHECK_IN_HISTORY)
+            settings.getStringOrNull(key)
         }
-    if (rawHistory.isNullOrBlank()) {
-        return emptyList()
+    if (rawValue.isNullOrBlank()) {
+        return fallback()
     }
-    return withContext(dispatchers.default) {
-        json.decodeFromString(ListSerializer(CheckInEntry.serializer()), rawHistory)
+    return try {
+        withContext(dispatchers.default) {
+            decode(rawValue)
+        }
+    } catch (_: SerializationException) {
+        withContext(dispatchers.io) {
+            settings.remove(key)
+        }
+        fallback()
+    } catch (_: IllegalArgumentException) {
+        withContext(dispatchers.io) {
+            settings.remove(key)
+        }
+        fallback()
     }
 }

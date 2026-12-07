@@ -1,10 +1,10 @@
 package com.adaptivetraining.android
 
 import android.app.Application
+import com.adaptivetraining.di.SharedModuleOverrides
 import com.adaptivetraining.di.platformModule
 import com.adaptivetraining.di.sharedCoreModule
 import com.adaptivetraining.ui.resources.ComposeCatalogDataSource
-import com.adaptivetraining.util.DefaultDispatcherProvider
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.context.startKoin
 import org.koin.mp.KoinPlatformTools
@@ -20,7 +20,12 @@ class AdaptiveTrainingApplication : Application() {
             modules(
                 platformModule(),
                 sharedCoreModule(
-                    catalogDataSourceOverride = ComposeCatalogDataSource(DefaultDispatcherProvider()),
+                    overrides =
+                        SharedModuleOverrides(
+                            catalogDataSourceFactory = { dispatchers ->
+                                ComposeCatalogDataSource(dispatchers)
+                            },
+                        ),
                 ),
             )
         }

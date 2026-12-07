@@ -12,6 +12,7 @@ import com.adaptivetraining.domain.model.PlanAdaptationResponse
 import com.adaptivetraining.domain.model.WeeklyPlan
 import com.adaptivetraining.domain.model.WorkoutDay
 import com.adaptivetraining.domain.model.WorkoutItem
+import com.adaptivetraining.domain.validation.PlanValidator
 import com.adaptivetraining.server.ai.AdaptationModelRunner
 import com.adaptivetraining.server.ai.FindSafeAlternativesArgs
 import com.adaptivetraining.server.ai.FindSafeAlternativesTool
@@ -20,7 +21,9 @@ import com.adaptivetraining.server.ai.GetCurrentPlanTool
 import com.adaptivetraining.server.ai.KoogGeminiModelRunner
 import com.adaptivetraining.server.ai.ModelGenerationOutput
 import com.adaptivetraining.server.service.AdaptationOrchestrator
+import com.adaptivetraining.server.service.AdaptationOrchestratorConfig
 import com.adaptivetraining.server.telemetry.AiTelemetryLogger
+import com.adaptivetraining.server.telemetry.AiTelemetrySample
 import com.adaptivetraining.util.DefaultDispatcherProvider
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
@@ -29,8 +32,13 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import java.util.concurrent.atomic.AtomicInteger
@@ -303,8 +311,11 @@ class AdaptationRoutesAndResilienceTest {
             assertEquals(AdaptationErrorCode.UPSTREAM_UNAVAILABLE, upstreamError.code)
             assertTrue(!upstreamError.message.contains("AIzaSecret123"))
             assertEquals(
-                "url=https://example.com?key=<REDACTED>&alt=json",
-                AdaptationOrchestrator.redactSecrets("url=https://example.com?key=AIzaSecret123&alt=json"),
+                "url=https://example.com?key=<REDACTED>&alt=json Bearer <REDACTED> x-goog-api-key: <REDACTED>",
+                AdaptationOrchestrator.redactSecrets(
+                    "url=https://example.com?key=AIzaSecret123&alt=json " +
+                        "Bearer ya29.secretToken x-goog-api-key: AIzaHeader",
+                ),
             )
         }
 
@@ -351,7 +362,132 @@ class AdaptationRoutesAndResilienceTest {
                     )
                 }
             assertEquals(HttpStatusCode.BadRequest, badPlanResponse.status)
+
+            val hugeBody = "{\"userConstraint\":\"${"x".repeat(70_000)}\"}"
+            val tooLargeResponse =
+                client.post("/api/adapt") {
+                    contentType(ContentType.Application.Json)
+                    setBody(hugeBody)
+                }
+            assertEquals(HttpStatusCode.PayloadTooLarge, tooLargeResponse.status)
+
+            val streamBadResponse =
+                client.post("/api/adapt/stream") {
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            PlanAdaptationRequest.serializer(),
+                            PlanAdaptationRequest(userConstraint = "   "),
+                        ),
+                    )
+                }
+            assertEquals(HttpStatusCode.BadRequest, streamBadResponse.status)
         }
+
+    @Test
+    fun `orchestrator bulkhead rejects overlapping adaptation and releases permit on completion`() =
+        runBlocking {
+            withTimeout(BULKHEAD_TEST_TIMEOUT_MS) {
+                val dispatchers = DefaultDispatcherProvider()
+                val started = CompletableDeferred<Unit>()
+                val gate = CompletableDeferred<Unit>()
+                val orchestrator =
+                    AdaptationOrchestrator(
+                        catalogDataSource = ClasspathCatalogDataSource(dispatchers),
+                        planValidator = PlanValidator(dispatchers),
+                        modelRunner = { _, _ ->
+                            started.complete(Unit)
+                            gate.await()
+                            ModelGenerationOutput(buildValidElbowSafeDiff(), 500, 200, 100L)
+                        },
+                        telemetryLogger = AiTelemetryLogger(),
+                        dispatchers = dispatchers,
+                        config = AdaptationOrchestratorConfig(maxConcurrentAdaptations = 1),
+                    )
+                val request = PlanAdaptationRequest(userConstraint = "right elbow pain")
+
+                val firstJob = async { orchestrator.adaptPlanStream(request).toList() }
+                started.await()
+
+                val secondEvents = orchestrator.adaptPlanStream(request).toList()
+                val rejected = secondEvents.filterIsInstance<AdaptationStreamEvent.Failed>().single()
+                assertEquals(AdaptationErrorCode.UPSTREAM_UNAVAILABLE, rejected.error.code)
+
+                gate.complete(Unit)
+                val firstEvents = firstJob.await()
+                assertTrue(
+                    firstEvents.any { it is AdaptationStreamEvent.Completed },
+                    "Expected Completed event, got: $firstEvents",
+                )
+
+                val afterRelease = orchestrator.adaptPlanStream(request).toList()
+                assertTrue(
+                    afterRelease.any { it is AdaptationStreamEvent.Completed },
+                    "Expected Completed after permit release, got: $afterRelease",
+                )
+            }
+        }
+
+    @Test
+    fun `uncollected adaptPlanStream flow does not leak bulkhead permits`() =
+        runBlocking {
+            withTimeout(BULKHEAD_TEST_TIMEOUT_MS) {
+                val dispatchers = DefaultDispatcherProvider()
+                val orchestrator =
+                    AdaptationOrchestrator(
+                        catalogDataSource = ClasspathCatalogDataSource(dispatchers),
+                        planValidator = PlanValidator(dispatchers),
+                        modelRunner = { _, _ ->
+                            ModelGenerationOutput(buildValidElbowSafeDiff(), 500, 200, 100L)
+                        },
+                        telemetryLogger = AiTelemetryLogger(),
+                        dispatchers = dispatchers,
+                        config = AdaptationOrchestratorConfig(maxConcurrentAdaptations = 1),
+                    )
+                val request = PlanAdaptationRequest(userConstraint = "right elbow pain")
+
+                val uncollectedFlows = List(3) { orchestrator.adaptPlanStream(request) }
+                assertEquals(3, uncollectedFlows.size)
+
+                val collected = orchestrator.adaptPlanStream(request).toList()
+                assertTrue(
+                    collected.any { it is AdaptationStreamEvent.Completed },
+                    "Expected Completed when previous flows were never collected, got: $collected",
+                )
+            }
+        }
+
+    @Test
+    fun `telemetry logger uses lite pricing rates for fallback lite models`() {
+        val logger = AiTelemetryLogger()
+        val flashRecord =
+            logger.record(
+                AiTelemetrySample(
+                    requestId = "flash_1",
+                    ttftMs = 200L,
+                    totalLatencyMs = 800L,
+                    promptTokens = 1_000_000,
+                    completionTokens = 1_000_000,
+                    validationRetries = 0,
+                    modelId = "gemini-3.8-flash",
+                ),
+            )
+        val liteRecord =
+            logger.record(
+                AiTelemetrySample(
+                    requestId = "lite_1",
+                    ttftMs = 150L,
+                    totalLatencyMs = 500L,
+                    promptTokens = 1_000_000,
+                    completionTokens = 1_000_000,
+                    validationRetries = 0,
+                    modelId = "gemini-3.5-flash-lite",
+                ),
+            )
+
+        assertEquals(2.80, flashRecord.estimatedCostUsd)
+        assertEquals(0.50, liteRecord.estimatedCostUsd)
+    }
 
     private fun createRetryCapturingRunner(
         callCounter: AtomicInteger,
@@ -491,5 +627,6 @@ class AdaptationRoutesAndResilienceTest {
     private companion object {
         const val SHORT_TIMEOUT_MS = 60L
         const val SLOW_SIMULATED_MODEL_MS = 500L
+        const val BULKHEAD_TEST_TIMEOUT_MS = 10_000L
     }
 }

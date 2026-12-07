@@ -250,4 +250,29 @@ class SettingsWorkoutRepositoryTest {
             assertEquals("entry_5", history.first().id)
             assertEquals("entry_${totalEntries - 1}", history.last().id)
         }
+
+    @Test
+    fun recoversGracefullyFromCorruptPersistedJsonAcrossPlanContextAndHistory() =
+        runTest {
+            val corruptSettings =
+                MapSettings().apply {
+                    putString(SettingsWorkoutRepository.KEY_ACTIVE_WEEKLY_PLAN, "{corrupt_json")
+                    putString(SettingsWorkoutRepository.KEY_ACTIVE_ADAPTATION_CONTEXT, "not_json")
+                    putString(SettingsWorkoutRepository.KEY_CHECK_IN_HISTORY, "[broken")
+                }
+            val dispatchers = TestDispatcherProvider(UnconfinedTestDispatcher(testScheduler))
+            val repository =
+                SettingsWorkoutRepository(
+                    settings = corruptSettings,
+                    catalogDataSource = BundledCatalogDataSource(dispatchers),
+                    dispatchers = dispatchers,
+                )
+
+            assertEquals(DefaultWeeklyPlanFixture.DEFAULT_PLAN_ID, repository.getActivePlan().id)
+            assertNull(repository.getAdaptationContext())
+            assertTrue(repository.getCheckInHistory().isEmpty())
+            assertNull(corruptSettings.getStringOrNull(SettingsWorkoutRepository.KEY_ACTIVE_WEEKLY_PLAN))
+            assertNull(corruptSettings.getStringOrNull(SettingsWorkoutRepository.KEY_ACTIVE_ADAPTATION_CONTEXT))
+            assertNull(corruptSettings.getStringOrNull(SettingsWorkoutRepository.KEY_CHECK_IN_HISTORY))
+        }
 }

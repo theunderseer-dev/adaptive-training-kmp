@@ -22,9 +22,9 @@ Adopt a **Hybrid Edge + Cloud AI Architecture** unified behind shared KMP domain
 2. **On-Device Edge AI (`iosApp/` — Swift `SwiftLocalAssessmentEngine` + `OnDeviceAssessmentActor`):**
    * Handles **Quick Check-in** (`Screen 3`) completely offline on the user's iPhone using **Apple `FoundationModels`** (`SystemLanguageModel.default`, `LanguageModelSession`, and `@Generable` structured output `OnDeviceReadinessSchema`), weak-linked via `@available(iOS 26.0, *)` over `IPHONEOS_DEPLOYMENT_TARGET = 18.0`.
    * Isolates all model availability checks and inference inside Swift `actor OnDeviceAssessmentActor` (strictly off `@MainActor`) with cooperative `Task.checkCancellation()` checks and a `Sendable` `AssessmentDecision` value bridge for Swift 6 strict concurrency.
-   * Applies deterministic post-inference biomechanical safety clamping (`pain >= 6`, or `pain >= 4` with English/Russian acute symptom keywords, forces `.low` readiness and `recommendCloudAdaptation = true`), returning a typed `LocalAssessmentResult` with a 1-tap handoff to Screen 2's cloud adaptation flow.
+   * Delegates deterministic post-inference safety clamping (`ReadinessSafetyPolicy.enforceSafetyInvariants`: `pain >= 6` or `pain >= 4` with EN/RU acute symptom keywords forces `.low` readiness, replaces any contradictory optimistic advice, and sets `recommendCloudAdaptation = true`), returning a typed `LocalAssessmentResult` with a 1-tap handoff to Screen 2's cloud adaptation flow.
 3. **Graceful Degradation & Platform Parity:**
-   * When Apple Intelligence is unavailable (e.g., CI iOS Simulator, iOS < 26, or ineligible hardware), `OnDeviceAssessmentActor` degrades cleanly to a deterministic Swift offline rule engine; Android and JVM targets use `RuleBasedLocalAssessmentEngine` in `:shared`—preserving Airplane Mode functionality and green CI builds without crashing.
+   * When Apple Intelligence is unavailable (e.g., CI iOS Simulator, iOS < 26, or ineligible hardware), `OnDeviceAssessmentActor` delegates to the shared `ReadinessSafetyPolicy.evaluateDeterministic(...)` from `:shared`—guaranteeing identical safety thresholds across Android, JVM, and iOS while keeping Airplane Mode operational and CI builds green.
 
 ## Consequences
 

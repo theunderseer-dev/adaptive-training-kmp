@@ -28,6 +28,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -37,6 +38,12 @@ import kotlinx.serialization.json.Json
 import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class AdaptationOrchestratorConfig(
+    val requestTimeoutMs: Long = AdaptationOrchestrator.DEFAULT_REQUEST_TIMEOUT_MS,
+    val maxConcurrentAdaptations: Int = AdaptationOrchestrator.DEFAULT_MAX_CONCURRENT_ADAPTATIONS,
+)
 
 class AdaptationOrchestrator(
     private val catalogDataSource: CatalogDataSource,
@@ -44,36 +51,79 @@ class AdaptationOrchestrator(
     private val modelRunner: AdaptationModelRunner,
     private val telemetryLogger: AiTelemetryLogger,
     private val dispatchers: DispatcherProvider,
-    private val requestTimeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS,
+    config: AdaptationOrchestratorConfig = AdaptationOrchestratorConfig(),
 ) {
+    private val requestTimeoutMs: Long = config.requestTimeoutMs
     private val logger = LoggerFactory.getLogger(AdaptationOrchestrator::class.java)
     private val catalogMutex = Mutex()
+    private val adaptationBulkhead = Semaphore(permits = config.maxConcurrentAdaptations.coerceAtLeast(1))
 
     @Volatile
     private var cachedCatalog: List<Exercise>? = null
 
-    fun adaptPlanStream(request: PlanAdaptationRequest): Flow<AdaptationStreamEvent> =
-        channelFlow {
-            val normalizedConstraint = request.userConstraint.trim()
-            val validationError = validateRequestBounds(normalizedConstraint, request.currentPlan)
-            if (validationError != null) {
-                send(
-                    AdaptationStreamEvent.Failed(
-                        AdaptationErrorPayload(
-                            code = AdaptationErrorCode.INVALID_REQUEST,
-                            message = validationError,
-                            retryable = false,
-                        ),
+    suspend fun getCatalogExerciseCount(): Int = loadCatalog().size
+
+    /**
+     * Validates request bounds and acquires a concurrency permit *before* HTTP streaming headers are committed,
+     * allowing both `/api/adapt` and `/api/adapt/stream` to return proper 400/503 status codes on rejection.
+     */
+    fun admitAdaptation(request: PlanAdaptationRequest): AdaptationAdmission {
+        val normalizedConstraint = request.userConstraint.trim()
+        val validationError = validateRequestBounds(normalizedConstraint, request.currentPlan)
+        return when {
+            validationError != null ->
+                AdaptationAdmission.Rejected(
+                    AdaptationErrorPayload(
+                        code = AdaptationErrorCode.INVALID_REQUEST,
+                        message = validationError,
+                        retryable = false,
                     ),
                 )
-                return@channelFlow
-            }
 
-            runGuardedAdaptation(
-                normalizedConstraint = normalizedConstraint,
-                requestedPlan = request.currentPlan,
-                emitEvent = { event -> send(event) },
-            )
+            !adaptationBulkhead.tryAcquire() ->
+                AdaptationAdmission.Rejected(
+                    AdaptationErrorPayload(
+                        code = AdaptationErrorCode.UPSTREAM_UNAVAILABLE,
+                        message = "Cloud AI coach is busy handling other requests. Please retry shortly.",
+                        retryable = true,
+                    ),
+                )
+
+            else -> {
+                val released = AtomicBoolean(false)
+                val releaseOnce = {
+                    if (released.compareAndSet(false, true)) {
+                        adaptationBulkhead.release()
+                    }
+                }
+                AdaptationAdmission.Admitted(
+                    events =
+                        channelFlow {
+                            try {
+                                runGuardedAdaptation(
+                                    normalizedConstraint = normalizedConstraint,
+                                    requestedPlan = request.currentPlan,
+                                    emitEvent = { event -> send(event) },
+                                )
+                            } finally {
+                                releaseOnce()
+                            }
+                        },
+                    releasePermit = releaseOnce,
+                )
+            }
+        }
+    }
+
+    fun adaptPlanStream(request: PlanAdaptationRequest): Flow<AdaptationStreamEvent> =
+        channelFlow {
+            when (val admission = admitAdaptation(request)) {
+                is AdaptationAdmission.Rejected -> send(AdaptationStreamEvent.Failed(admission.error))
+                is AdaptationAdmission.Admitted ->
+                    admission.use {
+                        admission.events.collect { event -> send(event) }
+                    }
+            }
         }
 
     private suspend fun runGuardedAdaptation(
@@ -178,6 +228,7 @@ class AdaptationOrchestrator(
                             invalid = initialValidation,
                             detectedConstraints = initialOutput.diff.detectedConstraints,
                             catalog = baseInput.catalog,
+                            dispatchers = dispatchers,
                         ),
                     emitEvent = emitEvent,
                 )
@@ -222,6 +273,7 @@ class AdaptationOrchestrator(
                             promptTokens = combinedPromptTokens,
                             completionTokens = combinedCompletionTokens,
                             firstActivityLatencyMs = earliestTtft,
+                            modelId = retryOutput.modelId,
                         ),
                     validationRetries = MAX_RETRIES,
                 )
@@ -232,6 +284,7 @@ class AdaptationOrchestrator(
                     promptTokens = combinedPromptTokens,
                     completionTokens = combinedCompletionTokens,
                     firstActivityLatencyMs = earliestTtft,
+                    modelId = retryOutput.modelId,
                 )
         }
     }
@@ -255,6 +308,7 @@ class AdaptationOrchestrator(
                             promptTokens = outcome.output.promptTokens,
                             completionTokens = outcome.output.completionTokens,
                             validationRetries = outcome.validationRetries,
+                            modelId = outcome.output.modelId,
                         ),
                     )
                 emitEvent(AdaptationStreamEvent.RationaleChunk(text = outcome.output.diff.summary))
@@ -276,6 +330,7 @@ class AdaptationOrchestrator(
                         promptTokens = outcome.promptTokens,
                         completionTokens = outcome.completionTokens,
                         validationRetries = MAX_RETRIES,
+                        modelId = outcome.modelId,
                     ),
                 )
                 emitEvent(
@@ -293,66 +348,8 @@ class AdaptationOrchestrator(
         }
     }
 
-    /**
-     * Enriches the validator report with deterministically computed, contraindication-free replacements in the
-     * same movement pattern, so the single bounded retry receives concrete catalog IDs instead of only an error.
-     */
-    private suspend fun buildCorrectionFeedback(
-        invalid: PlanValidationResult.Invalid,
-        detectedConstraints: List<String>,
-        catalog: List<Exercise>,
-    ): String =
-        withContext(dispatchers.default) {
-            val catalogById = catalog.associateBy(Exercise::id)
-            val leaks = invalid.violations.filterIsInstance<PlanValidationViolation.ContraindicationLeak>()
-            val excludedTags = (detectedConstraints + leaks.flatMap { it.violatedTags }).distinct()
-            val replacementHints =
-                leaks
-                    .map { it.exerciseId }
-                    .distinct()
-                    .mapNotNull { leakedId ->
-                        val pattern = catalogById[leakedId]?.movementPattern ?: return@mapNotNull null
-                        val safeIds =
-                            FindSafeAlternativesTool
-                                .filterCatalogDeterministically(
-                                    catalog = catalog,
-                                    excludedContraindications = excludedTags,
-                                    targetPattern = pattern,
-                                ).map(Exercise::id)
-                        "- Replace '$leakedId' ($pattern) with one of: ${safeIds.joinToString(", ")}"
-                    }
-
-            buildString {
-                append(invalid.formatErrorReport())
-                if (replacementHints.isNotEmpty()) {
-                    appendLine()
-                    appendLine()
-                    appendLine("VERIFIED SAFE REPLACEMENTS (same movement pattern, zero excluded tags):")
-                    append(replacementHints.joinToString("\n"))
-                }
-            }
-        }
-
-    private fun MissingGeminiApiKeyException.toFailedEvent(): AdaptationStreamEvent.Failed =
-        AdaptationStreamEvent.Failed(
-            AdaptationErrorPayload(
-                code = AdaptationErrorCode.MISSING_API_KEY,
-                message = "Server AI credentials are not configured.",
-                retryable = false,
-            ),
-        )
-
-    private fun timeoutFailedEvent(): AdaptationStreamEvent.Failed =
-        AdaptationStreamEvent.Failed(
-            AdaptationErrorPayload(
-                code = AdaptationErrorCode.UPSTREAM_TIMEOUT,
-                message = "Cloud AI adaptation timed out after ${requestTimeoutMs}ms.",
-                retryable = true,
-            ),
-        )
-
     private fun upstreamFailedEvent(cause: Throwable): AdaptationStreamEvent.Failed {
-        val safeSummary = redactSecrets(cause.message ?: cause::class.simpleName.orEmpty())
+        val safeSummary = summarizeThrowableSafely(cause)
         logger.warn("Upstream Cloud AI failure ({}): {}", cause::class.simpleName, safeSummary)
         return AdaptationStreamEvent.Failed(
             AdaptationErrorPayload(
@@ -377,6 +374,40 @@ class AdaptationOrchestrator(
         }
     }
 
+    private fun MissingGeminiApiKeyException.toFailedEvent(): AdaptationStreamEvent.Failed =
+        AdaptationStreamEvent.Failed(
+            AdaptationErrorPayload(
+                code = AdaptationErrorCode.MISSING_API_KEY,
+                message = "Server AI credentials are not configured.",
+                retryable = false,
+            ),
+        )
+
+    private fun timeoutFailedEvent(): AdaptationStreamEvent.Failed =
+        AdaptationStreamEvent.Failed(
+            AdaptationErrorPayload(
+                code = AdaptationErrorCode.UPSTREAM_TIMEOUT,
+                message = "Cloud AI adaptation timed out after ${requestTimeoutMs}ms.",
+                retryable = true,
+            ),
+        )
+
+    sealed interface AdaptationAdmission {
+        data class Rejected(
+            val error: AdaptationErrorPayload,
+        ) : AdaptationAdmission
+
+        class Admitted(
+            val events: Flow<AdaptationStreamEvent>,
+            private val releasePermit: () -> Unit,
+        ) : AdaptationAdmission,
+            AutoCloseable {
+            override fun close() {
+                releasePermit()
+            }
+        }
+    }
+
     private sealed interface ValidatedAttemptOutcome {
         data class Success(
             val output: ModelGenerationOutput,
@@ -388,38 +419,96 @@ class AdaptationOrchestrator(
             val promptTokens: Int,
             val completionTokens: Int,
             val firstActivityLatencyMs: Long?,
+            val modelId: String,
         ) : ValidatedAttemptOutcome
     }
 
-    private fun validateRequestBounds(
-        normalizedConstraint: String,
-        currentPlan: WeeklyPlan?,
-    ): String? =
-        when {
-            normalizedConstraint.isEmpty() -> "userConstraint must not be blank."
-            normalizedConstraint.length > MAX_CONSTRAINT_LENGTH ->
-                "userConstraint exceeds maximum length of $MAX_CONSTRAINT_LENGTH characters."
-            currentPlan != null && currentPlan.days.size > MAX_PLAN_DAYS ->
-                "currentPlan exceeds maximum of $MAX_PLAN_DAYS days."
-            currentPlan != null && currentPlan.days.sumOf { it.items.size } > MAX_PLAN_ITEMS ->
-                "currentPlan exceeds maximum of $MAX_PLAN_ITEMS scheduled items."
-            else -> null
-        }
-
     companion object {
         const val DEFAULT_REQUEST_TIMEOUT_MS = 90_000L
+        const val DEFAULT_MAX_CONCURRENT_ADAPTATIONS = 8
         const val MAX_CONSTRAINT_LENGTH = 1_000
         const val MAX_PLAN_DAYS = 14
         const val MAX_PLAN_ITEMS = 100
         const val MAX_RETRIES = 1
         private const val NANOS_PER_MILLI = 1_000_000L
-        private val SECRET_QUERY_REGEX = Regex("([?&]key=)[^&\\s\\]]+", RegexOption.IGNORE_CASE)
+        private val SECRET_QUERY_REGEX =
+            Regex("([?&](?:key|api_key)=)[^&\\s\\]]+", RegexOption.IGNORE_CASE)
+        private val SECRET_HEADER_REGEX =
+            Regex("((?:bearer\\s+|x-goog-api-key[:=]\\s*))[^\\s,;\\]]+", RegexOption.IGNORE_CASE)
         private val OrchestratorJson =
             Json {
                 ignoreUnknownKeys = true
                 encodeDefaults = true
             }
 
-        internal fun redactSecrets(rawText: String): String = SECRET_QUERY_REGEX.replace(rawText, "\$1<REDACTED>")
+        internal fun redactSecrets(rawText: String): String =
+            SECRET_HEADER_REGEX.replace(
+                SECRET_QUERY_REGEX.replace(rawText, "\$1<REDACTED>"),
+                "\$1<REDACTED>",
+            )
     }
 }
+
+private fun validateRequestBounds(
+    normalizedConstraint: String,
+    currentPlan: WeeklyPlan?,
+): String? =
+    when {
+        normalizedConstraint.isEmpty() -> "userConstraint must not be blank."
+        normalizedConstraint.length > AdaptationOrchestrator.MAX_CONSTRAINT_LENGTH ->
+            "userConstraint exceeds maximum length of ${AdaptationOrchestrator.MAX_CONSTRAINT_LENGTH} characters."
+        currentPlan != null && currentPlan.days.size > AdaptationOrchestrator.MAX_PLAN_DAYS ->
+            "currentPlan exceeds maximum of ${AdaptationOrchestrator.MAX_PLAN_DAYS} days."
+        currentPlan != null && currentPlan.days.sumOf { it.items.size } > AdaptationOrchestrator.MAX_PLAN_ITEMS ->
+            "currentPlan exceeds maximum of ${AdaptationOrchestrator.MAX_PLAN_ITEMS} scheduled items."
+        else -> null
+    }
+
+private suspend fun buildCorrectionFeedback(
+    invalid: PlanValidationResult.Invalid,
+    detectedConstraints: List<String>,
+    catalog: List<Exercise>,
+    dispatchers: DispatcherProvider,
+): String =
+    withContext(dispatchers.default) {
+        val catalogById = catalog.associateBy(Exercise::id)
+        val leaks = invalid.violations.filterIsInstance<PlanValidationViolation.ContraindicationLeak>()
+        val excludedTags = (detectedConstraints + leaks.flatMap { it.violatedTags }).distinct()
+        val replacementHints =
+            leaks
+                .map { it.exerciseId }
+                .distinct()
+                .mapNotNull { leakedId ->
+                    val pattern = catalogById[leakedId]?.movementPattern ?: return@mapNotNull null
+                    val safeIds =
+                        FindSafeAlternativesTool
+                            .filterCatalogDeterministically(
+                                catalog = catalog,
+                                excludedContraindications = excludedTags,
+                                targetPattern = pattern,
+                            ).map(Exercise::id)
+                    "- Replace '$leakedId' ($pattern) with one of: ${safeIds.joinToString(", ")}"
+                }
+
+        buildString {
+            append(invalid.formatErrorReport())
+            if (replacementHints.isNotEmpty()) {
+                appendLine()
+                appendLine()
+                appendLine("VERIFIED SAFE REPLACEMENTS (same movement pattern, zero excluded tags):")
+                append(replacementHints.joinToString("\n"))
+            }
+        }
+    }
+
+private fun summarizeThrowableSafely(cause: Throwable): String =
+    generateSequence(cause) { it.cause }
+        .take(MAX_THROWABLE_CAUSE_DEPTH)
+        .mapNotNull { throwable ->
+            throwable.message?.trim()?.takeIf(String::isNotEmpty)
+                ?: throwable::class.simpleName
+        }.distinct()
+        .joinToString(" <- ")
+        .let(AdaptationOrchestrator::redactSecrets)
+
+private const val MAX_THROWABLE_CAUSE_DEPTH = 4

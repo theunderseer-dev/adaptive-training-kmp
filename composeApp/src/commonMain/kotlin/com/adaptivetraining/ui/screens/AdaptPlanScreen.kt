@@ -14,7 +14,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -26,16 +29,27 @@ import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import com.adaptivetraining.presentation.adapt.AdaptPlanIntent
 import com.adaptivetraining.presentation.adapt.AdaptPlanUiState
 import com.adaptivetraining.presentation.adapt.AdaptStep
 import com.adaptivetraining.presentation.adapt.SubstitutionDiffUiModel
+import com.adaptivetraining.ui.rememberKeyboardDismisser
 import com.adaptivetraining.ui.theme.AdaptivePalette
 
 private val QuickConstraintPresets =
@@ -52,7 +66,27 @@ fun AdaptPlanScreen(
     onNavigateToPlan: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val listState = rememberLazyListState()
+    val dismissKeyboard = rememberKeyboardDismisser()
+    var pendingScrollToOutput by remember { mutableStateOf(false) }
+
+    LaunchedEffect(uiState.step, pendingScrollToOutput) {
+        if (!pendingScrollToOutput) {
+            return@LaunchedEffect
+        }
+        when (uiState.step) {
+            AdaptStep.STREAMING -> listState.animateScrollToItem(1)
+            AdaptStep.DIFF_READY, AdaptStep.ERROR, AdaptStep.APPLIED -> {
+                listState.animateScrollToItem(1)
+                pendingScrollToOutput = false
+            }
+
+            AdaptStep.IDLE -> pendingScrollToOutput = false
+        }
+    }
+
     LazyColumn(
+        state = listState,
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -62,12 +96,22 @@ fun AdaptPlanScreen(
                 constraintInput = uiState.constraintInput,
                 isStreaming = uiState.step == AdaptStep.STREAMING,
                 onInputChanged = { onIntent(AdaptPlanIntent.UpdateConstraintInput(it)) },
-                onSubmit = { onIntent(AdaptPlanIntent.SubmitAdaptation) },
+                onSubmit = {
+                    dismissKeyboard()
+                    pendingScrollToOutput = true
+                    onIntent(AdaptPlanIntent.SubmitAdaptation)
+                },
+                onDismissKeyboard = dismissKeyboard,
             )
         }
         adaptStepItems(
             uiState = uiState,
             onIntent = onIntent,
+            onRetry = {
+                dismissKeyboard()
+                pendingScrollToOutput = true
+                onIntent(AdaptPlanIntent.RetryAdaptation)
+            },
             onNavigateToPlan = onNavigateToPlan,
         )
     }
@@ -76,6 +120,7 @@ fun AdaptPlanScreen(
 private fun LazyListScope.adaptStepItems(
     uiState: AdaptPlanUiState,
     onIntent: (AdaptPlanIntent) -> Unit,
+    onRetry: () -> Unit,
     onNavigateToPlan: () -> Unit,
 ) {
     when (uiState.step) {
@@ -95,16 +140,18 @@ private fun LazyListScope.adaptStepItems(
                 AdaptErrorCard(
                     message = uiState.errorMessage.orEmpty(),
                     isRetryable = uiState.isRetryableError,
-                    onRetry = { onIntent(AdaptPlanIntent.RetryAdaptation) },
+                    onRetry = onRetry,
                 )
             }
 
         AdaptStep.DIFF_READY -> {
             item(key = "diff_summary") { DiffOverviewCard(uiState = uiState) }
-            items(
+            itemsIndexed(
                 items = uiState.substitutionCards,
-                key = { "${it.dayOfWeek}_${it.originalExerciseId}_${it.replacementExerciseId}" },
-            ) { substitution ->
+                key = { index, sub ->
+                    "${sub.dayOfWeek}_${sub.originalExerciseId}_${sub.replacementExerciseId}_$index"
+                },
+            ) { _, substitution ->
                 SubstitutionDiffCard(substitution = substitution)
             }
             item(key = "diff_actions") {
@@ -133,6 +180,7 @@ private fun AdaptInputCard(
     isStreaming: Boolean,
     onInputChanged: (String) -> Unit,
     onSubmit: () -> Unit,
+    onDismissKeyboard: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(
@@ -151,6 +199,13 @@ private fun AdaptInputCard(
             enabled = !isStreaming,
             minLines = 3,
             maxLines = 5,
+            shape = MaterialTheme.shapes.small,
+            keyboardOptions =
+                KeyboardOptions(
+                    capitalization = KeyboardCapitalization.Sentences,
+                    imeAction = ImeAction.Done,
+                ),
+            keyboardActions = KeyboardActions(onDone = { onDismissKeyboard() }),
             placeholder = {
                 Text("e.g., Right elbow hurts after yesterday's bench — keep shoulder work")
             },
@@ -163,7 +218,10 @@ private fun AdaptInputCard(
             ) {
                 QuickConstraintPresets.forEach { preset ->
                     SuggestionChip(
-                        onClick = { onInputChanged(preset) },
+                        onClick = {
+                            onDismissKeyboard()
+                            onInputChanged(preset)
+                        },
                         label = {
                             Text(
                                 text = preset.substringBefore(" —"),
@@ -223,7 +281,7 @@ private fun StreamingProgressCard(
 @Composable
 private fun DiffOverviewCard(uiState: AdaptPlanUiState) {
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
     ) {
@@ -361,7 +419,7 @@ private fun AdaptErrorCard(
     onRetry: () -> Unit,
 ) {
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
         colors = CardDefaults.cardColors(containerColor = AdaptivePalette.AccentAlertBg),
     ) {
         Column(

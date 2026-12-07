@@ -72,38 +72,11 @@ class PlanValidator(
         withContext(dispatchers.default) {
             val catalogById = catalog.associateBy(Exercise::id)
             val normalizedExcluded = normalizeTags(excludedContraindications)
-
-            val violations =
-                buildList {
-                    if (plan.days.isEmpty()) {
-                        add(
-                            PlanValidationViolation.EmptyScheduleStructure(
-                                location = "updatedPlan.days",
-                                reason = "WeeklyPlan must contain at least one scheduled WorkoutDay.",
-                            ),
-                        )
-                    }
-                    plan.days.forEach { day ->
-                        if (day.items.isEmpty()) {
-                            add(
-                                PlanValidationViolation.EmptyScheduleStructure(
-                                    location = "updatedPlan[${day.dayOfWeek}].items",
-                                    reason = "WorkoutDay '${day.dayOfWeek}' must contain at least one WorkoutItem.",
-                                ),
-                            )
-                        }
-                        day.items.forEach { item ->
-                            validateExerciseReference(
-                                location = "updatedPlan[${day.dayOfWeek}]",
-                                exerciseId = item.exerciseId,
-                                catalogById = catalogById,
-                                normalizedExcluded = normalizedExcluded,
-                            )?.let(::add)
-                        }
-                    }
-                }
-
-            violations.toValidationResult()
+            collectPlanViolations(
+                plan = plan,
+                catalogById = catalogById,
+                normalizedExcluded = normalizedExcluded,
+            ).toValidationResult()
         }
 
     suspend fun validateAdaptationDiff(
@@ -123,22 +96,62 @@ class PlanValidator(
             val substitutionViolations =
                 validateSubstitutions(
                     substitutions = diff.substitutions,
+                    updatedPlan = diff.updatedPlan,
                     catalogById = catalogById,
                     normalizedExcluded = combinedExcluded,
                 )
-            val planResult =
-                validatePlan(
-                    plan = diff.updatedPlan,
-                    catalog = catalog,
-                    excludedContraindications = combinedExcluded,
-                )
             val planViolations =
-                when (planResult) {
-                    PlanValidationResult.Valid -> emptyList()
-                    is PlanValidationResult.Invalid -> planResult.violations
-                }
+                collectPlanViolations(
+                    plan = diff.updatedPlan,
+                    catalogById = catalogById,
+                    normalizedExcluded = combinedExcluded,
+                )
 
             (dayOrderViolations + substitutionViolations + planViolations).toValidationResult()
+        }
+
+    private fun collectPlanViolations(
+        plan: WeeklyPlan,
+        catalogById: Map<String, Exercise>,
+        normalizedExcluded: Set<String>,
+    ): List<PlanValidationViolation> =
+        buildList {
+            if (plan.days.isEmpty()) {
+                add(
+                    PlanValidationViolation.EmptyScheduleStructure(
+                        location = "updatedPlan.days",
+                        reason = "WeeklyPlan must contain at least one scheduled WorkoutDay.",
+                    ),
+                )
+            }
+            plan.days.forEach { day ->
+                if (day.items.isEmpty()) {
+                    add(
+                        PlanValidationViolation.EmptyScheduleStructure(
+                            location = "updatedPlan[${day.dayOfWeek}].items",
+                            reason = "WorkoutDay '${day.dayOfWeek}' must contain at least one WorkoutItem.",
+                        ),
+                    )
+                }
+                day.items.forEachIndexed { itemIndex, item ->
+                    val location = "updatedPlan[${day.dayOfWeek}].items[$itemIndex]"
+                    if (item.sets <= 0 || item.reps.isBlank()) {
+                        add(
+                            PlanValidationViolation.EmptyScheduleStructure(
+                                location = location,
+                                reason =
+                                    "WorkoutItem '${item.exerciseId}' must have positive sets and non-blank reps.",
+                            ),
+                        )
+                    }
+                    validateExerciseReference(
+                        location = "updatedPlan[${day.dayOfWeek}]",
+                        exerciseId = item.exerciseId,
+                        catalogById = catalogById,
+                        normalizedExcluded = normalizedExcluded,
+                    )?.let(::add)
+                }
+            }
         }
 
     private fun validateDayOrder(
@@ -163,10 +176,12 @@ class PlanValidator(
 
     private fun validateSubstitutions(
         substitutions: List<ExerciseSubstitution>,
+        updatedPlan: WeeklyPlan,
         catalogById: Map<String, Exercise>,
         normalizedExcluded: Set<String>,
     ): List<PlanValidationViolation> =
         buildList {
+            val daysByName = updatedPlan.days.associateBy { it.dayOfWeek.trim().lowercase() }
             substitutions.forEachIndexed { index, sub ->
                 val location = "substitutions[$index:${sub.dayOfWeek}]"
                 if (sub.originalExerciseId !in catalogById) {
@@ -183,6 +198,40 @@ class PlanValidator(
                     catalogById = catalogById,
                     normalizedExcluded = normalizedExcluded,
                 )?.let(::add)
+
+                val targetDay = daysByName[sub.dayOfWeek.trim().lowercase()]
+                if (targetDay == null) {
+                    add(
+                        PlanValidationViolation.EmptyScheduleStructure(
+                            location = location,
+                            reason = "Substitution references day '${sub.dayOfWeek}' missing from updatedPlan.",
+                        ),
+                    )
+                } else {
+                    val scheduledIds = targetDay.items.mapTo(mutableSetOf()) { it.exerciseId }
+                    if (sub.replacementExerciseId !in scheduledIds) {
+                        add(
+                            PlanValidationViolation.EmptyScheduleStructure(
+                                location = location,
+                                reason =
+                                    "Replacement '${sub.replacementExerciseId}' is missing from " +
+                                        "updatedPlan[${targetDay.dayOfWeek}].",
+                            ),
+                        )
+                    }
+                    if (sub.originalExerciseId != sub.replacementExerciseId &&
+                        sub.originalExerciseId in scheduledIds
+                    ) {
+                        add(
+                            PlanValidationViolation.EmptyScheduleStructure(
+                                location = location,
+                                reason =
+                                    "Original exercise '${sub.originalExerciseId}' still remains in " +
+                                        "updatedPlan[${targetDay.dayOfWeek}].",
+                            ),
+                        )
+                    }
+                }
             }
         }
 

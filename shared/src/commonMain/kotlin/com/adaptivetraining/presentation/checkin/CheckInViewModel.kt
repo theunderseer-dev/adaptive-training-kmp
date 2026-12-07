@@ -66,6 +66,7 @@ class CheckInViewModel(
     val uiState: StateFlow<CheckInUiState> = _uiState.asStateFlow()
 
     private var historyLoadJob: Job? = null
+    private var assessmentJob: Job? = null
 
     init {
         loadHistory()
@@ -116,72 +117,86 @@ class CheckInViewModel(
                     _uiState.update { current -> current.copy(recentHistory = history) }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (ioError: IOException) {
-                    _uiState.update { it.copy(errorMessage = ioError.message) }
-                } catch (serializationError: SerializationException) {
-                    _uiState.update { it.copy(errorMessage = serializationError.message) }
+                } catch (_: IOException) {
+                    _uiState.update { it.copy(errorMessage = "Unable to load recent check-in history.") }
+                } catch (_: SerializationException) {
+                    _uiState.update { it.copy(errorMessage = "Unable to load recent check-in history.") }
                 }
             }
     }
 
     private fun submitAssessment() {
-        if (_uiState.value.isAssessing) {
+        if (assessmentJob?.isActive == true || _uiState.value.isAssessing) {
             return
         }
         historyLoadJob?.cancel()
         val snapshot = _uiState.value
         val trimmedNote = snapshot.note.trim()
 
-        viewModelScope.launch {
-            _uiState.update { it.copy(isAssessing = true, errorMessage = null) }
-            try {
-                val result =
-                    localAssessmentEngine.assess(
+        assessmentJob =
+            viewModelScope.launch {
+                _uiState.update { it.copy(isAssessing = true, errorMessage = null) }
+                try {
+                    performAndPersistAssessment(
                         painScore = snapshot.painScore,
                         fatigueScore = snapshot.fatigueScore,
-                        note = trimmedNote,
+                        trimmedNote = trimmedNote,
                     )
-                val entry =
-                    CheckInEntry(
-                        id = idGenerator.nextId(),
-                        recordedAtEpochMs = timeProvider.nowEpochMillis(),
-                        painScore = snapshot.painScore,
-                        fatigueScore = snapshot.fatigueScore,
-                        note = trimmedNote,
-                        assessment = result,
-                    )
-                repository.recordCheckIn(entry)
-                val updatedHistory = repository.getCheckInHistory().asReversed()
-                val suggestedPrompt =
-                    if (result.recommendCloudAdaptation) {
-                        buildAdaptationHandoffPrompt(
-                            painScore = snapshot.painScore,
-                            fatigueScore = snapshot.fatigueScore,
-                            note = trimmedNote,
-                        )
-                    } else {
-                        null
-                    }
-                _uiState.update { current ->
-                    current.copy(
-                        isAssessing = false,
-                        latestAssessment = result,
-                        suggestedAdaptationPrompt = suggestedPrompt,
-                        recentHistory = updatedHistory,
-                        errorMessage = null,
-                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: IOException) {
+                    recordCheckInError()
+                } catch (_: SerializationException) {
+                    recordCheckInError()
+                } catch (_: IllegalStateException) {
+                    recordCheckInError()
+                } catch (_: IllegalArgumentException) {
+                    recordCheckInError()
+                } finally {
+                    _uiState.update { current -> current.copy(isAssessing = false) }
                 }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (ioError: IOException) {
-                recordCheckInError(ioError)
-            } catch (serializationError: SerializationException) {
-                recordCheckInError(serializationError)
-            } catch (stateError: IllegalStateException) {
-                recordCheckInError(stateError)
-            } catch (argError: IllegalArgumentException) {
-                recordCheckInError(argError)
             }
+    }
+
+    private suspend fun performAndPersistAssessment(
+        painScore: Int,
+        fatigueScore: Int,
+        trimmedNote: String,
+    ) {
+        val result =
+            localAssessmentEngine.assess(
+                painScore = painScore,
+                fatigueScore = fatigueScore,
+                note = trimmedNote,
+            )
+        val entry =
+            CheckInEntry(
+                id = idGenerator.nextId(),
+                recordedAtEpochMs = timeProvider.nowEpochMillis(),
+                painScore = painScore,
+                fatigueScore = fatigueScore,
+                note = trimmedNote,
+                assessment = result,
+            )
+        repository.recordCheckIn(entry)
+        val updatedHistory = repository.getCheckInHistory().asReversed()
+        val suggestedPrompt =
+            if (result.recommendCloudAdaptation) {
+                buildAdaptationHandoffPrompt(
+                    painScore = painScore,
+                    fatigueScore = fatigueScore,
+                    note = trimmedNote,
+                )
+            } else {
+                null
+            }
+        _uiState.update { current ->
+            current.copy(
+                latestAssessment = result,
+                suggestedAdaptationPrompt = suggestedPrompt,
+                recentHistory = updatedHistory,
+                errorMessage = null,
+            )
         }
     }
 
@@ -196,11 +211,11 @@ class CheckInViewModel(
             "Post-workout check-in reported pain $painScore/10 and fatigue $fatigueScore/10 — reduce joint stress this week."
         }
 
-    private fun recordCheckInError(cause: Throwable) {
+    private fun recordCheckInError() {
         _uiState.update { current ->
             current.copy(
                 isAssessing = false,
-                errorMessage = cause.message ?: "Unable to complete readiness check-in.",
+                errorMessage = "Unable to complete readiness check-in. Please try again.",
             )
         }
     }

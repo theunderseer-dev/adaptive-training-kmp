@@ -85,6 +85,7 @@ class AdaptPlanViewModel(
     val uiState: StateFlow<AdaptPlanUiState> = _uiState.asStateFlow()
 
     private var streamingJob: Job? = null
+    private var applyJob: Job? = null
 
     fun onIntent(intent: AdaptPlanIntent) {
         when (intent) {
@@ -121,6 +122,8 @@ class AdaptPlanViewModel(
         }
         streamingJob?.cancel()
         streamingJob = null
+        applyJob?.cancel()
+        applyJob = null
         _uiState.update {
             AdaptPlanUiState(
                 step = AdaptStep.IDLE,
@@ -143,6 +146,8 @@ class AdaptPlanViewModel(
     private fun resetToIdle() {
         streamingJob?.cancel()
         streamingJob = null
+        applyJob?.cancel()
+        applyJob = null
         _uiState.update { AdaptPlanUiState() }
     }
 
@@ -171,8 +176,13 @@ class AdaptPlanViewModel(
                             userConstraint = normalizedConstraint,
                             currentPlan = activePlan,
                         )
+                    val expectedDayNames = activePlan.days.map { it.dayOfWeek }
                     cloudAdaptationService.streamAdaptation(request).collect { event ->
-                        handleStreamEvent(event = event, catalog = catalog)
+                        handleStreamEvent(
+                            event = event,
+                            catalog = catalog,
+                            expectedDayNames = expectedDayNames,
+                        )
                     }
                     if (_uiState.value.step == AdaptStep.STREAMING) {
                         transitionToError(
@@ -182,15 +192,18 @@ class AdaptPlanViewModel(
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (ioError: IOException) {
-                    transitionToError(message = ioError.message ?: "Network stream interrupted.", retryable = true)
-                } catch (serializationError: SerializationException) {
+                } catch (_: IOException) {
                     transitionToError(
-                        message = serializationError.message ?: "Invalid server payload.",
+                        message = "Network stream interrupted. Check your connection and try again.",
                         retryable = true,
                     )
-                } catch (stateError: IllegalStateException) {
-                    transitionToError(message = stateError.message ?: "Adaptation failed.", retryable = true)
+                } catch (_: SerializationException) {
+                    transitionToError(
+                        message = "Received an invalid response from Cloud AI coach. Please try again.",
+                        retryable = true,
+                    )
+                } catch (_: IllegalStateException) {
+                    transitionToError(message = "Cloud AI adaptation failed. Please try again.", retryable = true)
                 }
             }
     }
@@ -198,6 +211,7 @@ class AdaptPlanViewModel(
     private suspend fun handleStreamEvent(
         event: AdaptationStreamEvent,
         catalog: List<Exercise>,
+        expectedDayNames: List<String>,
     ) {
         when (event) {
             is AdaptationStreamEvent.Status ->
@@ -211,7 +225,12 @@ class AdaptPlanViewModel(
                 }
 
             is AdaptationStreamEvent.Completed ->
-                finalizeCompletedDiff(diff = event.diff, telemetry = event.telemetry, catalog = catalog)
+                finalizeCompletedDiff(
+                    diff = event.diff,
+                    telemetry = event.telemetry,
+                    catalog = catalog,
+                    expectedDayNames = expectedDayNames,
+                )
 
             is AdaptationStreamEvent.Failed ->
                 transitionToError(message = event.error.message, retryable = event.error.retryable)
@@ -222,26 +241,40 @@ class AdaptPlanViewModel(
         diff: PlanAdaptationDiff,
         telemetry: AiTelemetryRecord,
         catalog: List<Exercise>,
+        expectedDayNames: List<String>,
     ) {
-        when (val validation = planValidator.validateAdaptationDiff(diff = diff, catalog = catalog)) {
+        val validation =
+            planValidator.validateAdaptationDiff(
+                diff = diff,
+                catalog = catalog,
+                expectedDayNames = expectedDayNames,
+            )
+        when (validation) {
             PlanValidationResult.Valid -> {
-                val (cards, badges) =
+                val (humanizedDiff, cards, badges) =
                     withContext(dispatchers.default) {
                         val catalogById = catalog.associateBy(Exercise::id)
-                        val mappedCards = diff.substitutions.map { sub -> mapSubstitution(sub, catalogById) }
+                        val mappedDiff =
+                            diff.copy(
+                                summary = LabelFormatter.humanizeExerciseIds(diff.summary, catalogById),
+                            )
+                        val mappedCards =
+                            diff.substitutions
+                                .distinctBy { Triple(it.dayOfWeek, it.originalExerciseId, it.replacementExerciseId) }
+                                .map { sub -> mapSubstitution(sub, catalogById) }
                         val mappedBadges =
                             diff.detectedConstraints
                                 .map(LabelFormatter::formatTag)
                                 .filter(String::isNotEmpty)
                                 .distinct()
-                        mappedCards to mappedBadges
+                        Triple(mappedDiff, mappedCards, mappedBadges)
                     }
                 _uiState.update { current ->
                     current.copy(
                         step = AdaptStep.DIFF_READY,
                         streamStageMessage = null,
-                        streamedRationale = diff.summary.ifBlank { current.streamedRationale },
-                        pendingDiff = diff,
+                        streamedRationale = humanizedDiff.summary.ifBlank { current.streamedRationale },
+                        pendingDiff = humanizedDiff,
                         substitutionCards = cards,
                         detectedConstraintBadges = badges,
                         telemetry = telemetry,
@@ -261,26 +294,27 @@ class AdaptPlanViewModel(
 
     private fun applyPendingDiff() {
         val diff = _uiState.value.pendingDiff ?: return
-        if (_uiState.value.step != AdaptStep.DIFF_READY) {
+        if (_uiState.value.step != AdaptStep.DIFF_READY || applyJob?.isActive == true) {
             return
         }
-        viewModelScope.launch {
-            try {
-                repository.applyAdaptation(diff)
-                _uiState.update { current ->
-                    current.copy(
-                        step = AdaptStep.APPLIED,
-                        errorMessage = null,
-                    )
+        applyJob =
+            viewModelScope.launch {
+                try {
+                    repository.applyAdaptation(diff)
+                    _uiState.update { current ->
+                        current.copy(
+                            step = AdaptStep.APPLIED,
+                            errorMessage = null,
+                        )
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: IOException) {
+                    transitionToError(message = "Failed to save adapted plan locally.", retryable = true)
+                } catch (_: IllegalStateException) {
+                    transitionToError(message = "Failed to save adapted plan locally.", retryable = true)
                 }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (ioError: IOException) {
-                transitionToError(message = ioError.message ?: "Failed to save adapted plan.", retryable = true)
-            } catch (stateError: IllegalStateException) {
-                transitionToError(message = stateError.message ?: "Failed to save adapted plan.", retryable = true)
             }
-        }
     }
 
     private fun transitionToError(
@@ -325,7 +359,7 @@ private fun mapSubstitution(
         replacementExerciseName =
             catalogById[substitution.replacementExerciseId]?.name
                 ?: LabelFormatter.formatTag(substitution.replacementExerciseId),
-        reason = substitution.reason,
+        reason = LabelFormatter.humanizeExerciseIds(substitution.reason, catalogById),
     )
 
 private fun appendChunkCleanly(

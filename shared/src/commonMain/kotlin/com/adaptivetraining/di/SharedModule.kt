@@ -25,11 +25,13 @@ import kotlinx.serialization.json.Json
 import org.koin.core.module.Module
 import org.koin.core.module.dsl.viewModel
 import org.koin.dsl.module
+import org.koin.dsl.onClose
 
 expect fun platformModule(): Module
 
 data class SharedModuleOverrides(
     val catalogDataSource: CatalogDataSource? = null,
+    val catalogDataSourceFactory: ((DispatcherProvider) -> CatalogDataSource)? = null,
     val localAssessmentEngine: LocalAssessmentEngine? = null,
     val cloudAdaptationService: CloudAdaptationService? = null,
     val serverBaseUrl: String? = null,
@@ -65,7 +67,8 @@ private fun Module.registerCoreAndDataBindings(
         }
     }
     single<CatalogDataSource> {
-        overrides.catalogDataSource
+        overrides.catalogDataSourceFactory?.invoke(get())
+            ?: overrides.catalogDataSource
             ?: catalogDataSourceOverride
             ?: BundledCatalogDataSource(dispatchers = get())
     }
@@ -83,7 +86,9 @@ private fun Module.registerCoreAndDataBindings(
             ?: localAssessmentEngineOverride
             ?: RuleBasedLocalAssessmentEngine(dispatchers = get())
     }
-    single<HttpClient> { createAdaptationHttpClient(engine = get(), jsonCodec = get()) }
+    single<HttpClient> { createAdaptationHttpClient(engine = get(), jsonCodec = get()) } onClose { client ->
+        client?.close()
+    }
     single<CloudAdaptationService> {
         overrides.cloudAdaptationService
             ?: KtorCloudAdaptationService(

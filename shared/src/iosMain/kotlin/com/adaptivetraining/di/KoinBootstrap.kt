@@ -2,6 +2,7 @@ package com.adaptivetraining.di
 
 import com.adaptivetraining.data.catalog.CatalogDataSource
 import com.adaptivetraining.domain.ai.LocalAssessmentEngine
+import com.adaptivetraining.util.DispatcherProvider
 import org.koin.core.context.startKoin
 import org.koin.mp.KoinPlatformTools
 
@@ -23,6 +24,7 @@ object KoinBootstrap {
     fun initializeIfNeeded(
         localAssessmentEngine: LocalAssessmentEngine? = null,
         catalogDataSource: CatalogDataSource? = null,
+        catalogDataSourceFactory: ((DispatcherProvider) -> CatalogDataSource)? = null,
     ) {
         if (KoinPlatformTools.defaultContext().getOrNull() != null) {
             return
@@ -31,8 +33,12 @@ object KoinBootstrap {
             modules(
                 platformModule(),
                 sharedCoreModule(
-                    catalogDataSourceOverride = catalogDataSource,
-                    localAssessmentEngineOverride = localAssessmentEngine,
+                    overrides =
+                        SharedModuleOverrides(
+                            catalogDataSource = catalogDataSource,
+                            catalogDataSourceFactory = catalogDataSourceFactory,
+                            localAssessmentEngine = localAssessmentEngine,
+                        ),
                 ),
             )
         }

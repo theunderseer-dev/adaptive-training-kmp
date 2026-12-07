@@ -7,6 +7,7 @@ import io.ktor.client.engine.HttpClientEngine
 import io.ktor.client.engine.darwin.Darwin
 import org.koin.core.module.Module
 import org.koin.dsl.module
+import org.koin.dsl.onClose
 import platform.Foundation.NSBundle
 import platform.Foundation.NSUserDefaults
 
@@ -21,6 +22,8 @@ actual fun platformModule(): Module =
 
         single<HttpClientEngine> {
             Darwin.create()
+        } onClose { engine ->
+            engine?.close()
         }
 
         single<ServerEndpointConfig> {

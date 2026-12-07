@@ -153,6 +153,56 @@ class PlanValidatorTest {
                         "lower_back_strain" in it.violatedTags
                 },
             )
+
+            val invalidSetsPlan =
+                WeeklyPlan(
+                    id = "zero_sets",
+                    weekLabel = "Week 1",
+                    days =
+                        listOf(
+                            WorkoutDay(
+                                dayOfWeek = "Monday",
+                                title = "Push",
+                                items = listOf(WorkoutItem("pec_deck_machine_fly", sets = 0, reps = " ")),
+                            ),
+                        ),
+                )
+            val invalidSetsResult =
+                assertIs<PlanValidationResult.Invalid>(validator.validatePlan(invalidSetsPlan, catalog))
+            assertTrue(
+                invalidSetsResult.violations.any { it is PlanValidationViolation.EmptyScheduleStructure },
+            )
+        }
+
+    @Test
+    fun validatorRejectsInconsistentSubstitutionNotAppliedToUpdatedPlan() =
+        runTest {
+            val dispatchers = TestDispatcherProvider(UnconfinedTestDispatcher(testScheduler))
+            val catalog = loadCatalog(dispatchers)
+            val validator = PlanValidator(dispatchers)
+
+            val mismatchedDiff =
+                createElbowSafeAdaptationDiff().copy(
+                    substitutions =
+                        listOf(
+                            ExerciseSubstitution(
+                                dayOfWeek = "Monday",
+                                originalExerciseId = "barbell_bench_press",
+                                replacementExerciseId = "band_pull_apart",
+                                reason = "Claimed band pull apart, omitted from Monday.",
+                            ),
+                        ),
+                )
+            val mismatchedResult =
+                assertIs<PlanValidationResult.Invalid>(
+                    validator.validateAdaptationDiff(diff = mismatchedDiff, catalog = catalog),
+                )
+            assertTrue(
+                mismatchedResult.violations.any {
+                    it is PlanValidationViolation.EmptyScheduleStructure &&
+                        it.detailMessage.contains("band_pull_apart")
+                },
+            )
         }
 
     private fun createElbowSafeAdaptationDiff(): PlanAdaptationDiff =

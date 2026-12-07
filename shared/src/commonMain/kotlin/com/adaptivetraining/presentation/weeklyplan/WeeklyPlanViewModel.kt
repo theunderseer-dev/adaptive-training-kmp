@@ -62,6 +62,7 @@ class WeeklyPlanViewModel(
     val uiState: StateFlow<WeeklyPlanUiState> = _uiState.asStateFlow()
 
     private var observationJob: Job? = null
+    private var resetJob: Job? = null
 
     init {
         startObservingPlan()
@@ -95,28 +96,32 @@ class WeeklyPlanViewModel(
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (ioError: IOException) {
-                    recordLoadError(ioError)
-                } catch (serializationError: SerializationException) {
-                    recordLoadError(serializationError)
-                } catch (stateError: IllegalStateException) {
-                    recordLoadError(stateError)
+                } catch (_: IOException) {
+                    recordLoadError("Unable to load weekly workout plan.")
+                } catch (_: SerializationException) {
+                    recordLoadError("Unable to load weekly workout plan.")
+                } catch (_: IllegalStateException) {
+                    recordLoadError("Unable to load weekly workout plan.")
                 }
             }
     }
 
     private fun resetPlan() {
-        viewModelScope.launch {
-            try {
-                repository.resetToDefaultPlan()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (ioError: IOException) {
-                recordLoadError(ioError)
-            } catch (stateError: IllegalStateException) {
-                recordLoadError(stateError)
-            }
+        if (resetJob?.isActive == true) {
+            return
         }
+        resetJob =
+            viewModelScope.launch {
+                try {
+                    repository.resetToDefaultPlan()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: IOException) {
+                    recordLoadError("Unable to reset workout plan.")
+                } catch (_: IllegalStateException) {
+                    recordLoadError("Unable to reset workout plan.")
+                }
+            }
     }
 
     private suspend fun loadCatalogMap(): Map<String, Exercise> {
@@ -146,7 +151,10 @@ class WeeklyPlanViewModel(
                 weekLabel = plan.weekLabel,
                 days = mappedDays,
                 isAdapted = adaptationContext != null,
-                adaptationSummary = adaptationContext?.summary,
+                adaptationSummary =
+                    adaptationContext?.summary?.let { summary ->
+                        LabelFormatter.humanizeExerciseIds(summary, catalogById)
+                    },
                 constraintBadges = badges,
                 errorMessage = null,
             )
@@ -180,11 +188,11 @@ class WeeklyPlanViewModel(
         )
     }
 
-    private fun recordLoadError(cause: Throwable) {
+    private fun recordLoadError(userMessage: String) {
         _uiState.update { current ->
             current.copy(
                 isLoading = false,
-                errorMessage = cause.message ?: "Unable to load weekly workout plan.",
+                errorMessage = userMessage,
             )
         }
     }
