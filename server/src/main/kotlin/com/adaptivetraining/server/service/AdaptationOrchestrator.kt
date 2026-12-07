@@ -11,9 +11,11 @@ import com.adaptivetraining.domain.model.Exercise
 import com.adaptivetraining.domain.model.PlanAdaptationRequest
 import com.adaptivetraining.domain.model.WeeklyPlan
 import com.adaptivetraining.domain.validation.PlanValidationResult
+import com.adaptivetraining.domain.validation.PlanValidationViolation
 import com.adaptivetraining.domain.validation.PlanValidator
 import com.adaptivetraining.server.ai.AdaptationGenerationInput
 import com.adaptivetraining.server.ai.AdaptationModelRunner
+import com.adaptivetraining.server.ai.FindSafeAlternativesTool
 import com.adaptivetraining.server.ai.MissingGeminiApiKeyException
 import com.adaptivetraining.server.ai.ModelGenerationOutput
 import com.adaptivetraining.server.telemetry.AiTelemetryLogger
@@ -123,6 +125,8 @@ class AdaptationOrchestrator(
             emitEvent(upstreamFailedEvent(ioError))
         } catch (serializationError: SerializationException) {
             emitEvent(upstreamFailedEvent(serializationError))
+        } catch (argError: IllegalArgumentException) {
+            emitEvent(upstreamFailedEvent(argError))
         } catch (stateError: IllegalStateException) {
             emitEvent(upstreamFailedEvent(stateError))
         }
@@ -145,11 +149,13 @@ class AdaptationOrchestrator(
             ),
         )
 
+        val expectedDays = baseInput.activePlan.days.map { it.dayOfWeek }
         return when (
             val initialValidation =
                 planValidator.validateAdaptationDiff(
-                    initialOutput.diff,
-                    baseInput.catalog,
+                    diff = initialOutput.diff,
+                    catalog = baseInput.catalog,
+                    expectedDayNames = expectedDays,
                 )
         ) {
             PlanValidationResult.Valid ->
@@ -162,7 +168,12 @@ class AdaptationOrchestrator(
                 executeRetryAttempt(
                     baseInput = baseInput,
                     initialOutput = initialOutput,
-                    errorReport = initialValidation.formatErrorReport(),
+                    errorReport =
+                        buildCorrectionFeedback(
+                            invalid = initialValidation,
+                            detectedConstraints = initialOutput.diff.detectedConstraints,
+                            catalog = baseInput.catalog,
+                        ),
                     emitEvent = emitEvent,
                 )
         }
@@ -187,7 +198,12 @@ class AdaptationOrchestrator(
                 onProgress = emitEvent,
             )
 
-        val retryValidation = planValidator.validateAdaptationDiff(retryOutput.diff, baseInput.catalog)
+        val retryValidation =
+            planValidator.validateAdaptationDiff(
+                diff = retryOutput.diff,
+                catalog = baseInput.catalog,
+                expectedDayNames = baseInput.activePlan.days.map { it.dayOfWeek },
+            )
         val combinedPromptTokens = initialOutput.promptTokens + retryOutput.promptTokens
         val combinedCompletionTokens = initialOutput.completionTokens + retryOutput.completionTokens
         val earliestTtft = initialOutput.firstActivityLatencyMs ?: retryOutput.firstActivityLatencyMs
@@ -272,6 +288,46 @@ class AdaptationOrchestrator(
         }
     }
 
+    /**
+     * Enriches the validator report with deterministically computed, contraindication-free replacements in the
+     * same movement pattern, so the single bounded retry receives concrete catalog IDs instead of only an error.
+     */
+    private suspend fun buildCorrectionFeedback(
+        invalid: PlanValidationResult.Invalid,
+        detectedConstraints: List<String>,
+        catalog: List<Exercise>,
+    ): String =
+        withContext(dispatchers.default) {
+            val catalogById = catalog.associateBy(Exercise::id)
+            val leaks = invalid.violations.filterIsInstance<PlanValidationViolation.ContraindicationLeak>()
+            val excludedTags = (detectedConstraints + leaks.flatMap { it.violatedTags }).distinct()
+            val replacementHints =
+                leaks
+                    .map { it.exerciseId }
+                    .distinct()
+                    .mapNotNull { leakedId ->
+                        val pattern = catalogById[leakedId]?.movementPattern ?: return@mapNotNull null
+                        val safeIds =
+                            FindSafeAlternativesTool
+                                .filterCatalogDeterministically(
+                                    catalog = catalog,
+                                    excludedContraindications = excludedTags,
+                                    targetPattern = pattern,
+                                ).map(Exercise::id)
+                        "- Replace '$leakedId' ($pattern) with one of: ${safeIds.joinToString(", ")}"
+                    }
+
+            buildString {
+                append(invalid.formatErrorReport())
+                if (replacementHints.isNotEmpty()) {
+                    appendLine()
+                    appendLine()
+                    appendLine("VERIFIED SAFE REPLACEMENTS (same movement pattern, zero excluded tags):")
+                    append(replacementHints.joinToString("\n"))
+                }
+            }
+        }
+
     private fun MissingGeminiApiKeyException.toFailedEvent(): AdaptationStreamEvent.Failed =
         AdaptationStreamEvent.Failed(
             AdaptationErrorPayload(
@@ -330,7 +386,7 @@ class AdaptationOrchestrator(
     }
 
     companion object {
-        const val DEFAULT_REQUEST_TIMEOUT_MS = 60_000L
+        const val DEFAULT_REQUEST_TIMEOUT_MS = 90_000L
         const val MAX_RETRIES = 1
         private const val NANOS_PER_MILLI = 1_000_000L
         private val OrchestratorJson =

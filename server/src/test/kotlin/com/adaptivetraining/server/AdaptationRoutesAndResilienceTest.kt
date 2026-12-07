@@ -356,32 +356,54 @@ class AdaptationRoutesAndResilienceTest {
                         reason = "Eliminates elbow flexion stress while targeting lats.",
                     ),
                 ),
-            updatedPlan =
-                WeeklyPlan(
-                    id = "elbow_safe_plan",
-                    weekLabel = "Week 1 · Elbow-Safe Adaptation",
-                    days =
-                        listOf(
-                            WorkoutDay(
-                                dayOfWeek = "Monday",
-                                title = "Upper Push & Core",
-                                items =
-                                    listOf(
-                                        WorkoutItem("pec_deck_machine_fly", 3, "12-15"),
-                                        WorkoutItem("cable_lateral_raise_cuff", 3, "12-15"),
-                                        WorkoutItem("forearm_plank", 3, "45s"),
-                                    ),
+            updatedPlan = buildValidElbowSafePlan(),
+        )
+
+    private fun buildValidElbowSafePlan(): WeeklyPlan =
+        WeeklyPlan(
+            id = "elbow_safe_plan",
+            weekLabel = "Week 1 · Elbow-Safe Adaptation",
+            days =
+                listOf(
+                    WorkoutDay(
+                        dayOfWeek = "Monday",
+                        title = "Upper Push & Core",
+                        items =
+                            listOf(
+                                WorkoutItem("pec_deck_machine_fly", 3, "12-15"),
+                                WorkoutItem("cable_lateral_raise_cuff", 3, "12-15"),
+                                WorkoutItem("forearm_plank", 3, "45s"),
                             ),
-                            WorkoutDay(
-                                dayOfWeek = "Thursday",
-                                title = "Upper Pull",
-                                items =
-                                    listOf(
-                                        WorkoutItem("straight_arm_cable_pulldown", 4, "10-12"),
-                                        WorkoutItem("band_pull_apart", 3, "15-20"),
-                                    ),
+                    ),
+                    WorkoutDay(
+                        dayOfWeek = "Tuesday",
+                        title = "Lower Strength & Hinge",
+                        items =
+                            listOf(
+                                WorkoutItem("barbell_back_squat", 4, "6-8"),
+                                WorkoutItem("romanian_deadlift_dumbbell", 3, "8-10"),
+                                WorkoutItem("dead_bug", 3, "10/side"),
                             ),
-                        ),
+                    ),
+                    WorkoutDay(
+                        dayOfWeek = "Thursday",
+                        title = "Upper Pull",
+                        items =
+                            listOf(
+                                WorkoutItem("straight_arm_cable_pulldown", 4, "10-12"),
+                                WorkoutItem("band_pull_apart", 3, "15-20"),
+                            ),
+                    ),
+                    WorkoutDay(
+                        dayOfWeek = "Saturday",
+                        title = "Full-Body Conditioning & Mobility",
+                        items =
+                            listOf(
+                                WorkoutItem("glute_bridge_floor", 3, "12"),
+                                WorkoutItem("step_up_low_box", 3, "10/leg"),
+                                WorkoutItem("thoracic_open_book", 2, "8/side"),
+                            ),
+                    ),
                 ),
         )
 

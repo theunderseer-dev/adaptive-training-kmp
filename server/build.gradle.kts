@@ -26,10 +26,43 @@ tasks.processResources {
 }
 
 tasks.test {
-    systemProperty(
-        "runPromptEvals",
-        providers.gradleProperty("runPromptEvals").orElse("false").get(),
-    )
+    val runPromptEvals = providers.gradleProperty("runPromptEvals").orElse("false").get()
+    val evalsEnabled = runPromptEvals.equals("true", ignoreCase = true)
+    systemProperty("runPromptEvals", runPromptEvals)
+    outputs.upToDateWhen { !evalsEnabled }
+
+    if (evalsEnabled) {
+        testLogging {
+            showStandardStreams = true
+        }
+        val dotEnvFile =
+            rootProject.layout.projectDirectory
+                .file(".env")
+                .asFile
+        if (System.getenv("GEMINI_API_KEY").isNullOrBlank() && dotEnvFile.isFile) {
+            dotEnvFile
+                .readLines()
+                .map(String::trim)
+                .filter { it.isNotEmpty() && !it.startsWith("#") && '=' in it }
+                .forEach { line ->
+                    val key =
+                        line
+                            .substringBefore('=')
+                            .trim()
+                            .removePrefix("export")
+                            .trim()
+                    val value =
+                        line
+                            .substringAfter('=')
+                            .trim()
+                            .removeSurrounding("\"")
+                            .removeSurrounding("'")
+                    if ((key == "GEMINI_API_KEY" || key == "GEMINI_MODEL") && value.isNotEmpty()) {
+                        environment(key, value)
+                    }
+                }
+        }
+    }
 }
 
 dependencies {

@@ -117,6 +117,44 @@ class PlanValidatorTest {
             assertIs<PlanValidationResult.Valid>(result)
         }
 
+    @Test
+    fun validatorRejectsEmptyScheduleAndCatchesOmittedConstraintTags() =
+        runTest {
+            val dispatchers = TestDispatcherProvider(UnconfinedTestDispatcher(testScheduler))
+            val catalog = loadCatalog(dispatchers)
+            val validator = PlanValidator(dispatchers)
+
+            val emptyDayPlan =
+                WeeklyPlan(
+                    id = "empty_day_plan",
+                    weekLabel = "Week 1",
+                    days = listOf(WorkoutDay(dayOfWeek = "Monday", title = "Empty", items = emptyList())),
+                )
+            val emptyResult = validator.validatePlan(plan = emptyDayPlan, catalog = catalog)
+            val emptyInvalid = assertIs<PlanValidationResult.Invalid>(emptyResult)
+            assertTrue(
+                emptyInvalid.violations.any { it is PlanValidationViolation.EmptyScheduleStructure },
+            )
+
+            val diffMissingLowerBackTag =
+                createElbowSafeAdaptationDiff().copy(
+                    updatedPlan = DefaultWeeklyPlanFixture.create(),
+                )
+            val multiConstraintResult =
+                validator.validateAdaptationDiff(
+                    diff = diffMissingLowerBackTag,
+                    catalog = catalog,
+                    additionalExcludedContraindications = setOf("lower_back_strain"),
+                )
+            val multiInvalid = assertIs<PlanValidationResult.Invalid>(multiConstraintResult)
+            assertTrue(
+                multiInvalid.violations.any {
+                    it is PlanValidationViolation.ContraindicationLeak &&
+                        "lower_back_strain" in it.violatedTags
+                },
+            )
+        }
+
     private fun createElbowSafeAdaptationDiff(): PlanAdaptationDiff =
         PlanAdaptationDiff(
             summary = "Removed elbow flexion/extension load while preserving shoulder & torso work.",

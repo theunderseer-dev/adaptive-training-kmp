@@ -15,11 +15,11 @@ A common default in LLM prototypes is **Vector RAG** (embedding exercise descrip
 
 ## Decision
 
-We will **not** use a vector database or RAG pipeline. Instead, we implement **Deterministic Tool Calling + Structured Outputs** using **JetBrains Koog 1.0** backed by **Google Gemini API**:
+We will **not** use a vector database or RAG pipeline. Instead, we implement **Deterministic Tool Calling + Structured Outputs** using **JetBrains Koog 1.4.0** backed by **Google Gemini API** (`gemini-3.8-flash` with automatic transient-capacity/quota fallback to `gemini-3.5-flash-lite` and `gemini-2.5-flash-lite`):
 
-1. **Curated Domain Catalog:** Maintain a structured `exercise_catalog.json` where every exercise has explicit `movementPattern`, `jointStress`, and standardized `contraindications` tags.
+1. **Curated Domain Catalog & Compact Index:** Maintain a structured `exercise_catalog.json` (36 exercises) where every exercise has explicit `movementPattern`, `jointStress`, and standardized `contraindications` tags, paired with a compact contraindication reference in the system prompt to minimize multi-turn tool-loop latency.
 2. **Deterministic Filtering Tools:** Expose typed Kotlin tools to Koog (`getCurrentPlan()` and `findSafeAlternatives(excludedContraindications, targetPattern)`). Safety filtering is executed in deterministic Kotlin code, never delegated to probabilistic vector similarity.
-3. **Strict Structured Output + Validation Gate:** Require the model to return a `@Serializable PlanAdaptationDiff`. Before streaming the final diff to the client, `:server` runs the shared `PlanValidator` (`:shared` module). If any `exerciseId` is missing from the catalog or violates an excluded contraindication, `:server` triggers at most **1 bounded self-correction retry** with the exact validation error, falling back to a safe typed error if validation still fails.
+3. **Strict Structured Output + Enriched Validation Gate:** Require the model to return a `@Serializable PlanAdaptationDiff`. Before streaming the final diff to the client, `:server` runs the shared `PlanValidator` (`:shared` module) verifying catalog IDs, contraindications, and exact 4-day schedule preservation. On failure, `:server` enriches the validation report with pattern-matched safe replacement IDs from `findSafeAlternatives` and triggers at most **1 bounded self-correction retry**, falling back to a typed `VALIDATION_EXHAUSTED` error if validation still fails.
 
 ## Consequences
 

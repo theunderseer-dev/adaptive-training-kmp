@@ -246,6 +246,14 @@ private fun ScheduledExerciseRow(exercise: ScheduledExerciseUiModel) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            exercise.notes?.takeIf(String::isNotBlank)?.let { coachingCue ->
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = coachingCue,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
         Surface(
             color = MaterialTheme.colorScheme.surfaceVariant,

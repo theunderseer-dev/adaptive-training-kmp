@@ -23,9 +23,9 @@ We also need to balance speed for a 14-day Vertical Slice MVP against demonstrat
    * All business logic, MVI ViewModels (official Jetpack KMP `lifecycle-viewmodel`), repository contracts, and validation live in `:shared`.
    * For this 3-screen MVP, Compose Multiplatform shares the UI to maximize delivery speed; because `:shared` exposes clean ViewModels and states, any high-touch iOS screen can be swapped to native SwiftUI incrementally without rewriting domain logic.
 3. **Swift Interop Ergonomics (No CocoaPods):**
-   * Use **Swift Package Manager (SPM)** exclusively for iOS dependencies (e.g., LiteRT-LM).
-   * Enable **SKIE (Swift/Kotlin Interface Enhancer)** on the exported framework so Kotlin `suspend` functions, `StateFlow`, and `enum`/sealed types map cleanly to Swift `async`/`await`, `AsyncSequence`, and exhaustive `switch` statements.
-   * Inject the Swift `LocalAssessmentEngine` into **Koin (Kotlin DSL, no KSP)** via a single flat startup helper in `iosMain`.
+   * Use **Swift Package Manager (SPM)** and Apple system frameworks exclusively for iOS dependencies (zero CocoaPods).
+   * Enable **SKIE (Swift/Kotlin Interface Enhancer)** on the exported framework so Kotlin `StateFlow` and `enum`/`sealed` types (`ReadinessLevel`) map cleanly to Swift `AsyncSequence` and exhaustive `switch` statements. Scope `SuspendInterop.Enabled(false)` to `LocalAssessmentEngine` in `composeApp/build.gradle.kts` so Swift 6 implements Clang's native `assess(painScore:fatigueScore:note:) async throws` protocol witness cleanly without exposing `__assess` double-underscore stubs.
+   * Inject `SwiftLocalAssessmentEngine` into **Koin (Kotlin DSL, no KSP)** via `ComposeIosBootstrap.shared.start(localAssessmentEngine:)` at `iosApp` startup.
 
 ## Consequences
 
