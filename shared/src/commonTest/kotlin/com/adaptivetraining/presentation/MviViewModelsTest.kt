@@ -4,17 +4,20 @@ import app.cash.turbine.test
 import com.adaptivetraining.data.catalog.BundledCatalogDataSource
 import com.adaptivetraining.data.repository.SettingsWorkoutRepository
 import com.adaptivetraining.domain.ai.CloudAdaptationService
+import com.adaptivetraining.domain.ai.ReadinessSafetyPolicy
 import com.adaptivetraining.domain.ai.RuleBasedLocalAssessmentEngine
 import com.adaptivetraining.domain.model.AdaptationErrorCode
 import com.adaptivetraining.domain.model.AdaptationErrorPayload
 import com.adaptivetraining.domain.model.AdaptationStreamEvent
 import com.adaptivetraining.domain.model.AiTelemetryRecord
 import com.adaptivetraining.domain.model.ExerciseSubstitution
+import com.adaptivetraining.domain.model.LocalAssessmentResult
 import com.adaptivetraining.domain.model.PlanAdaptationDiff
 import com.adaptivetraining.domain.model.ReadinessLevel
 import com.adaptivetraining.domain.model.WeeklyPlan
 import com.adaptivetraining.domain.model.WorkoutDay
 import com.adaptivetraining.domain.model.WorkoutItem
+import com.adaptivetraining.domain.repository.WorkoutRepository
 import com.adaptivetraining.domain.validation.PlanValidator
 import com.adaptivetraining.presentation.adapt.AdaptPlanIntent
 import com.adaptivetraining.presentation.adapt.AdaptPlanViewModel
@@ -25,6 +28,7 @@ import com.adaptivetraining.presentation.weeklyplan.WeeklyPlanIntent
 import com.adaptivetraining.presentation.weeklyplan.WeeklyPlanViewModel
 import com.adaptivetraining.testutil.TestDispatcherProvider
 import com.russhwolf.settings.MapSettings
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -260,6 +264,35 @@ class MviViewModelsTest {
                                         WorkoutItem("forearm_plank", 3, "45s"),
                                     ),
                             ),
+                            WorkoutDay(
+                                dayOfWeek = "Tuesday",
+                                title = "Lower Strength & Hinge",
+                                items =
+                                    listOf(
+                                        WorkoutItem("barbell_back_squat", 4, "6-8"),
+                                        WorkoutItem("romanian_deadlift_dumbbell", 3, "8-10"),
+                                        WorkoutItem("dead_bug", 3, "10/side"),
+                                    ),
+                            ),
+                            WorkoutDay(
+                                dayOfWeek = "Thursday",
+                                title = "Upper Pull",
+                                items =
+                                    listOf(
+                                        WorkoutItem("straight_arm_cable_pulldown", 4, "10-12"),
+                                        WorkoutItem("band_pull_apart", 3, "15-20"),
+                                    ),
+                            ),
+                            WorkoutDay(
+                                dayOfWeek = "Saturday",
+                                title = "Full-Body Conditioning & Mobility",
+                                items =
+                                    listOf(
+                                        WorkoutItem("glute_bridge_floor", 3, "12"),
+                                        WorkoutItem("step_up_low_box", 3, "10/leg"),
+                                        WorkoutItem("thoracic_open_book", 2, "8/side"),
+                                    ),
+                            ),
                         ),
                 ),
         )
@@ -317,4 +350,124 @@ class MviViewModelsTest {
                         ),
                 ),
         )
+
+    @Test
+    fun humanizesSnakeCaseExerciseIdsInSummaryAndSubstitutionReasons() =
+        runTest {
+            val testDispatcher = UnconfinedTestDispatcher(testScheduler)
+            Dispatchers.setMain(testDispatcher)
+            val dispatchers = TestDispatcherProvider(testDispatcher)
+            val repository = createTestRepository(dispatchers)
+            val rawDiff =
+                buildElbowSafeDiff().let { base ->
+                    base.copy(
+                        summary = "Replaced barbell_bench_press with pec_deck_machine_fly for elbow safety.",
+                        substitutions =
+                            base.substitutions.map { sub ->
+                                sub.copy(reason = "Swap barbell_bench_press -> pec_deck_machine_fly.")
+                            },
+                    )
+                }
+            val weeklyViewModel = WeeklyPlanViewModel(repository = repository, dispatchers = dispatchers)
+            val adaptViewModel =
+                createAdaptViewModel(repository, dispatchers) {
+                    flowOf(
+                        AdaptationStreamEvent.Completed(
+                            diff = rawDiff,
+                            telemetry = AiTelemetryRecord("req_human", 100L, 400L, 300, 120, 0.0005, 0),
+                        ),
+                    )
+                }
+
+            adaptViewModel.onIntent(AdaptPlanIntent.UpdateConstraintInput("Elbow hurts"))
+            adaptViewModel.onIntent(AdaptPlanIntent.SubmitAdaptation)
+
+            val adaptState = adaptViewModel.uiState.value
+            assertEquals(
+                "Replaced Barbell Bench Press with Pec Deck Machine Fly for elbow safety.",
+                adaptState.pendingDiff?.summary,
+            )
+            assertEquals(
+                "Swap Barbell Bench Press -> Pec Deck Machine Fly.",
+                adaptState.substitutionCards.single().reason,
+            )
+
+            adaptViewModel.onIntent(AdaptPlanIntent.ApplyAdaptedPlan)
+            assertEquals(
+                "Replaced Barbell Bench Press with Pec Deck Machine Fly for elbow safety.",
+                weeklyViewModel.uiState.value.adaptationSummary,
+            )
+        }
+
+    @Test
+    fun readinessSafetyPolicyEnforcesInvariantAndReplacesContradictoryAdvice() {
+        val overridden =
+            ReadinessSafetyPolicy.enforceSafetyInvariants(
+                modelResult =
+                    LocalAssessmentResult(
+                        readinessLevel = ReadinessLevel.HIGH,
+                        shortAdvice = "All good, push heavy squats today!",
+                        recommendCloudAdaptation = false,
+                    ),
+                painScore = 7,
+                fatigueScore = 4,
+                note = "sharp pinch",
+            )
+        assertEquals(ReadinessLevel.LOW, overridden.readinessLevel)
+        assertTrue(overridden.recommendCloudAdaptation)
+        assertFalse(overridden.shortAdvice.contains("push heavy"))
+
+        val bilingual =
+            ReadinessSafetyPolicy.evaluateDeterministic(
+                painScore = 4,
+                fatigueScore = 3,
+                note = "Резко болит колено",
+            )
+        assertEquals(ReadinessLevel.LOW, bilingual.readinessLevel)
+        assertTrue(bilingual.recommendCloudAdaptation)
+    }
+
+    @Test
+    fun applyAdaptedPlanIgnoresDoubleTapWhileSaveIsInFlight() =
+        runTest {
+            val testDispatcher = UnconfinedTestDispatcher(testScheduler)
+            Dispatchers.setMain(testDispatcher)
+            val dispatchers = TestDispatcherProvider(testDispatcher)
+            val baseRepository = createTestRepository(dispatchers)
+            val applyGate = CompletableDeferred<Unit>()
+            var applyCount = 0
+            val gatedRepository =
+                object : WorkoutRepository by baseRepository {
+                    override suspend fun applyAdaptation(diff: PlanAdaptationDiff) {
+                        applyCount += 1
+                        applyGate.await()
+                        baseRepository.applyAdaptation(diff)
+                    }
+                }
+            val adaptViewModel =
+                AdaptPlanViewModel(
+                    repository = gatedRepository,
+                    cloudAdaptationService = {
+                        flowOf(
+                            AdaptationStreamEvent.Completed(
+                                diff = buildElbowSafeDiff(),
+                                telemetry = AiTelemetryRecord("req_dup", 100L, 400L, 300, 120, 0.0005, 0),
+                            ),
+                        )
+                    },
+                    planValidator = PlanValidator(dispatchers),
+                    dispatchers = dispatchers,
+                )
+
+            adaptViewModel.onIntent(AdaptPlanIntent.UpdateConstraintInput("Elbow hurts"))
+            adaptViewModel.onIntent(AdaptPlanIntent.SubmitAdaptation)
+            assertEquals(AdaptStep.DIFF_READY, adaptViewModel.uiState.value.step)
+
+            adaptViewModel.onIntent(AdaptPlanIntent.ApplyAdaptedPlan)
+            adaptViewModel.onIntent(AdaptPlanIntent.ApplyAdaptedPlan)
+            assertEquals(1, applyCount)
+
+            applyGate.complete(Unit)
+            assertEquals(AdaptStep.APPLIED, adaptViewModel.uiState.value.step)
+        }
 }

@@ -7,6 +7,7 @@ import io.ktor.client.engine.HttpClientEngine
 import io.ktor.client.engine.cio.CIO
 import org.koin.core.module.Module
 import org.koin.dsl.module
+import org.koin.dsl.onClose
 import java.util.prefs.Preferences
 
 private const val PREFERENCES_NODE = "com/adaptivetraining/kmp"
@@ -20,6 +21,8 @@ actual fun platformModule(): Module =
 
         single<HttpClientEngine> {
             CIO.create()
+        } onClose { engine ->
+            engine?.close()
         }
 
         single<ServerEndpointConfig> {

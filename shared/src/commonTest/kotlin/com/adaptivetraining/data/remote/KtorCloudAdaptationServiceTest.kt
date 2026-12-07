@@ -16,6 +16,8 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
+import io.ktor.utils.io.ByteChannel
+import io.ktor.utils.io.writeStringUtf8
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -133,6 +135,140 @@ class KtorCloudAdaptationServiceTest {
                 val failed = assertIs<AdaptationStreamEvent.Failed>(awaitItem())
                 assertEquals(AdaptationErrorCode.UPSTREAM_UNAVAILABLE, failed.error.code)
                 assertTrue(failed.error.retryable)
+                assertTrue(!failed.error.message.contains("192.168.1.10"))
+                assertTrue(!failed.error.message.contains("Connection refused"))
+                awaitComplete()
+            }
+        }
+
+    @Test
+    fun streamAdaptationHandlesHtmlProxyErrorsWithoutCrashing() =
+        runTest {
+            val dispatchers = TestDispatcherProvider(UnconfinedTestDispatcher(testScheduler))
+            val htmlProxyEngine =
+                MockEngine {
+                    respond(
+                        content = "<html><body>502 Bad Gateway</body></html>",
+                        status = HttpStatusCode.BadGateway,
+                        headers = headersOf(HttpHeaders.ContentType, ContentType.Text.Html.toString()),
+                    )
+                }
+            val htmlProxyService =
+                KtorCloudAdaptationService(
+                    httpClient = createAdaptationHttpClient(htmlProxyEngine, json),
+                    endpointConfig = ServerEndpointConfig("http://10.0.2.2:8080"),
+                    dispatchers = dispatchers,
+                    json = json,
+                )
+
+            htmlProxyService.streamAdaptation(PlanAdaptationRequest("wrist pain")).test {
+                val failed = assertIs<AdaptationStreamEvent.Failed>(awaitItem())
+                assertEquals(AdaptationErrorCode.UPSTREAM_UNAVAILABLE, failed.error.code)
+                assertTrue(failed.error.message.contains("HTTP 502"))
+                awaitComplete()
+            }
+        }
+
+    @Test
+    fun streamAdaptationSupportsMultilineSseDataAndCompletesImmediatelyAfterTerminalEvent() =
+        runTest {
+            val dispatchers = TestDispatcherProvider(UnconfinedTestDispatcher(testScheduler))
+            val completedEvent =
+                AdaptationStreamEvent.Completed(
+                    diff =
+                        PlanAdaptationDiff(
+                            summary = "Multiline SSE update.",
+                            detectedConstraints = listOf("elbow_pain"),
+                            substitutions = emptyList(),
+                            updatedPlan = DefaultWeeklyPlanFixture.create(),
+                        ),
+                    telemetry = AiTelemetryRecord("req_multi", 120L, 600L, 300, 100, 0.0004, 0),
+                )
+            val encodedCompleted = json.encodeToString(AdaptationStreamEvent.serializer(), completedEvent)
+            val splitIndex = encodedCompleted.length / 2
+            val openChannel = ByteChannel(autoFlush = true)
+            openChannel.writeStringUtf8(
+                "event: completed\n" +
+                    "data: ${encodedCompleted.substring(0, splitIndex)}\n" +
+                    "data: ${encodedCompleted.substring(splitIndex)}\n\n",
+            )
+
+            val keepAliveEngine =
+                MockEngine {
+                    respond(
+                        content = openChannel,
+                        status = HttpStatusCode.OK,
+                        headers = headersOf(HttpHeaders.ContentType, ContentType.Text.EventStream.toString()),
+                    )
+                }
+            val service =
+                KtorCloudAdaptationService(
+                    httpClient = createAdaptationHttpClient(keepAliveEngine, json),
+                    endpointConfig = ServerEndpointConfig("http://localhost:8080"),
+                    dispatchers = dispatchers,
+                    json = json,
+                )
+
+            service.streamAdaptation(PlanAdaptationRequest("elbow pain")).test {
+                assertEquals(completedEvent, awaitItem())
+                awaitComplete()
+            }
+            openChannel.close()
+        }
+
+    @Test
+    fun streamAdaptationRejectsOversizedSingleSseLineWithoutUnboundedBuffering() =
+        runTest {
+            val dispatchers = TestDispatcherProvider(UnconfinedTestDispatcher(testScheduler))
+            val oversizedLine = "data: ${"a".repeat(600_000)}\n\n"
+            val engine =
+                MockEngine {
+                    respond(
+                        content = oversizedLine,
+                        status = HttpStatusCode.OK,
+                        headers = headersOf(HttpHeaders.ContentType, ContentType.Text.EventStream.toString()),
+                    )
+                }
+            val service =
+                KtorCloudAdaptationService(
+                    httpClient = createAdaptationHttpClient(engine, json),
+                    endpointConfig = ServerEndpointConfig("http://localhost:8080"),
+                    dispatchers = dispatchers,
+                    json = json,
+                )
+
+            service.streamAdaptation(PlanAdaptationRequest("elbow pain")).test {
+                val failed = assertIs<AdaptationStreamEvent.Failed>(awaitItem())
+                assertEquals(AdaptationErrorCode.UPSTREAM_UNAVAILABLE, failed.error.code)
+                awaitComplete()
+            }
+        }
+
+    @Test
+    fun streamAdaptationCapsOversizedErrorResponseBody() =
+        runTest {
+            val dispatchers = TestDispatcherProvider(UnconfinedTestDispatcher(testScheduler))
+            val hugeHtmlError = "<html>${"x".repeat(32_768)}</html>"
+            val engine =
+                MockEngine {
+                    respond(
+                        content = hugeHtmlError,
+                        status = HttpStatusCode.BadGateway,
+                        headers = headersOf(HttpHeaders.ContentType, ContentType.Text.Html.toString()),
+                    )
+                }
+            val service =
+                KtorCloudAdaptationService(
+                    httpClient = createAdaptationHttpClient(engine, json),
+                    endpointConfig = ServerEndpointConfig("http://localhost:8080"),
+                    dispatchers = dispatchers,
+                    json = json,
+                )
+
+            service.streamAdaptation(PlanAdaptationRequest("wrist pain")).test {
+                val failed = assertIs<AdaptationStreamEvent.Failed>(awaitItem())
+                assertEquals(AdaptationErrorCode.UPSTREAM_UNAVAILABLE, failed.error.code)
+                assertTrue(failed.error.message.contains("HTTP 502"))
                 awaitComplete()
             }
         }

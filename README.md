@@ -13,8 +13,10 @@ A **3-screen Vertical Slice MVP** demonstrating production **Kotlin Multiplatfor
 
 ## 90-Second Hardware Demo
 
-> **[TBD — Task 5]** *Link / embed 60–90s screen recording captured on a physical iPhone:*
-> 1. Weekly Plan overview -> 2. Natural-language injury constraint (*"right elbow hurts, keep shoulders"*) -> 3. Streaming Before/After diff & Apply -> 4. Offline Quick Check-in running in Airplane Mode.
+https://github.com/user-attachments/assets/0f898603-fc18-41f6-bcbb-c69117fdc5aa
+
+Walkthrough captured on physical iPhone hardware:
+1. Weekly Plan overview -> 2. Natural-language injury constraint -> 3. Streaming Before/After diff & Apply -> 4. Offline Quick Check-in running in Airplane Mode (`63.8 MB` peak RAM).
 
 ---
 
@@ -90,7 +92,7 @@ All cloud adaptation requests pass through `AiTelemetryLogger`; on-device memory
 | **Est. Cost per Adaptation** | **\$0.008551** avg (**\$0.068411** / 8 runs) | Avg 5,571 prompt + 2,752 completion tokens per request |
 | **Validation Self-Correction Rate** | **75.0%** (6 / 8 requests) | Bounded max-1 retry with pattern-matched safe replacements; 100% passed final gate |
 | **Prompt Eval Pass Rate** | **8 / 8** (100%) | 0 hallucinated IDs, 0 contraindication violations, 4/4 days preserved |
-| **iOS On-Device Inference RAM** | `[Pending Hardware Gauge]` MB | Peak footprint on physical iPhone in Airplane Mode |
+| **iOS On-Device Inference RAM** | **63.8 MB** peak (**58.1 MB** steady) | Measured via Xcode Memory Gauge on physical iPhone in Airplane Mode |
 
 ---
 

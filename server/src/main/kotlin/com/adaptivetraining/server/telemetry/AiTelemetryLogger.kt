@@ -13,6 +13,7 @@ data class AiTelemetrySample(
     val promptTokens: Int,
     val completionTokens: Int,
     val validationRetries: Int,
+    val modelId: String = AiTelemetryLogger.DEFAULT_MODEL_ID,
 )
 
 class AiTelemetryLogger(
@@ -24,7 +25,8 @@ class AiTelemetryLogger(
 
     fun record(sample: AiTelemetrySample): AiTelemetryRecord {
         val estimatedCostUsd =
-            estimateGeminiFlashCostUsd(
+            estimateModelCostUsd(
+                modelId = sample.modelId,
                 promptTokens = sample.promptTokens,
                 completionTokens = sample.completionTokens,
             )
@@ -45,17 +47,20 @@ class AiTelemetryLogger(
         }
 
         val serialized = json.encodeToString(AiTelemetryRecord.serializer(), record)
-        logger.info("ai_telemetry={}", serialized)
+        logger.info("ai_telemetry_model={} ai_telemetry={}", sample.modelId, serialized)
         return record
     }
 
     fun recentRecords(): List<AiTelemetryRecord> = retainedRecords.toList()
 
     companion object {
+        const val DEFAULT_MODEL_ID = "gemini-3.8-flash"
         private const val DEFAULT_MAX_RETAINED_RECORDS = 200
         private const val TOKENS_PER_MILLION = 1_000_000.0
         private const val GEMINI_FLASH_INPUT_USD_PER_MILLION = 0.30
         private const val GEMINI_FLASH_OUTPUT_USD_PER_MILLION = 2.50
+        private const val GEMINI_LITE_INPUT_USD_PER_MILLION = 0.10
+        private const val GEMINI_LITE_OUTPUT_USD_PER_MILLION = 0.40
         private const val COST_PRECISION_SCALE = 1_000_000.0
 
         val DefaultTelemetryJson: Json =
@@ -64,16 +69,32 @@ class AiTelemetryLogger(
                 ignoreUnknownKeys = true
             }
 
-        fun estimateGeminiFlashCostUsd(
+        fun estimateModelCostUsd(
+            modelId: String,
             promptTokens: Int,
             completionTokens: Int,
         ): Double {
+            val isLiteModel = modelId.contains("lite", ignoreCase = true)
+            val inputRate =
+                if (isLiteModel) GEMINI_LITE_INPUT_USD_PER_MILLION else GEMINI_FLASH_INPUT_USD_PER_MILLION
+            val outputRate =
+                if (isLiteModel) GEMINI_LITE_OUTPUT_USD_PER_MILLION else GEMINI_FLASH_OUTPUT_USD_PER_MILLION
             val safePrompt = promptTokens.coerceAtLeast(0)
             val safeCompletion = completionTokens.coerceAtLeast(0)
             val rawUsd =
-                (safePrompt / TOKENS_PER_MILLION) * GEMINI_FLASH_INPUT_USD_PER_MILLION +
-                    (safeCompletion / TOKENS_PER_MILLION) * GEMINI_FLASH_OUTPUT_USD_PER_MILLION
+                (safePrompt / TOKENS_PER_MILLION) * inputRate +
+                    (safeCompletion / TOKENS_PER_MILLION) * outputRate
             return round(rawUsd * COST_PRECISION_SCALE) / COST_PRECISION_SCALE
         }
+
+        fun estimateGeminiFlashCostUsd(
+            promptTokens: Int,
+            completionTokens: Int,
+        ): Double =
+            estimateModelCostUsd(
+                modelId = DEFAULT_MODEL_ID,
+                promptTokens = promptTokens,
+                completionTokens = completionTokens,
+            )
     }
 }

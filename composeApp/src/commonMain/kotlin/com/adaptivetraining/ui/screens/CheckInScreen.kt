@@ -9,7 +9,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -19,18 +23,33 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import com.adaptivetraining.domain.model.CheckInEntry
 import com.adaptivetraining.domain.model.LocalAssessmentResult
 import com.adaptivetraining.domain.model.ReadinessLevel
 import com.adaptivetraining.presentation.checkin.CheckInIntent
 import com.adaptivetraining.presentation.checkin.CheckInUiState
+import com.adaptivetraining.ui.rememberKeyboardDismisser
 import com.adaptivetraining.ui.theme.AdaptivePalette
 import kotlin.math.roundToInt
+
+private const val RESULT_BASE_ITEM_INDEX = 2
+private const val MAX_VISIBLE_CHECK_INS = 5
 
 @Composable
 fun CheckInScreen(
@@ -39,30 +58,37 @@ fun CheckInScreen(
     onHandoffToAdapt: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val listState = rememberLazyListState()
+    val dismissKeyboard = rememberKeyboardDismisser()
+    var pendingScrollToResult by remember { mutableStateOf(false) }
+
+    CheckInResultAutoScroll(
+        listState = listState,
+        pendingScrollToResult = pendingScrollToResult,
+        uiState = uiState,
+        onScrolled = { pendingScrollToResult = false },
+    )
+
     LazyColumn(
+        state = listState,
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         item(key = "checkin_header") {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = "Quick Check-in",
-                    style = MaterialTheme.typography.headlineMedium,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = "Offline on-device readiness check before or after training.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            CheckInHeader()
         }
 
         item(key = "checkin_form") {
             CheckInFormCard(
                 uiState = uiState,
                 onIntent = onIntent,
+                onSubmit = {
+                    dismissKeyboard()
+                    pendingScrollToResult = true
+                    onIntent(CheckInIntent.SubmitCheckIn)
+                },
+                onDismissKeyboard = dismissKeyboard,
             )
         }
 
@@ -82,28 +108,72 @@ fun CheckInScreen(
             }
         }
 
-        if (uiState.recentHistory.isNotEmpty()) {
-            item(key = "history_title") {
-                Text(
-                    text = "Recent Check-ins",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-            items(
-                items = uiState.recentHistory.take(5),
-                key = CheckInEntry::id,
-            ) { entry ->
-                CheckInHistoryRow(entry = entry)
-            }
+        checkInHistoryItems(uiState.recentHistory)
+    }
+}
+
+@Composable
+private fun CheckInResultAutoScroll(
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    pendingScrollToResult: Boolean,
+    uiState: CheckInUiState,
+    onScrolled: () -> Unit,
+) {
+    LaunchedEffect(
+        pendingScrollToResult,
+        uiState.isAssessing,
+        uiState.latestAssessment,
+        uiState.errorMessage,
+    ) {
+        if (!pendingScrollToResult || uiState.isAssessing) {
+            return@LaunchedEffect
         }
+        if (uiState.errorMessage != null || uiState.latestAssessment != null) {
+            listState.animateScrollToItem(RESULT_BASE_ITEM_INDEX)
+            onScrolled()
+        }
+    }
+}
+
+@Composable
+private fun CheckInHeader() {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = "Quick Check-in",
+            style = MaterialTheme.typography.headlineMedium,
+            fontWeight = FontWeight.Bold,
+        )
+        Text(
+            text = "Offline on-device readiness check before or after training.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+private fun LazyListScope.checkInHistoryItems(recentHistory: List<CheckInEntry>) {
+    if (recentHistory.isEmpty()) {
+        return
+    }
+    item(key = "history_title") {
+        Text(
+            text = "Recent Check-ins",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+    items(
+        items = recentHistory.take(MAX_VISIBLE_CHECK_INS),
+        key = CheckInEntry::id,
+    ) { entry ->
+        CheckInHistoryRow(entry = entry)
     }
 }
 
 @Composable
 private fun CheckInErrorCard(error: String) {
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
         colors = CardDefaults.cardColors(containerColor = AdaptivePalette.AccentAlertBg),
     ) {
         Text(
@@ -119,6 +189,8 @@ private fun CheckInErrorCard(error: String) {
 private fun CheckInFormCard(
     uiState: CheckInUiState,
     onIntent: (CheckInIntent) -> Unit,
+    onSubmit: () -> Unit,
+    onDismissKeyboard: () -> Unit,
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -146,13 +218,20 @@ private fun CheckInFormCard(
                 onValueChange = { onIntent(CheckInIntent.UpdateNote(it)) },
                 minLines = 2,
                 maxLines = 4,
+                shape = MaterialTheme.shapes.small,
+                keyboardOptions =
+                    KeyboardOptions(
+                        capitalization = KeyboardCapitalization.Sentences,
+                        imeAction = ImeAction.Done,
+                    ),
+                keyboardActions = KeyboardActions(onDone = { onDismissKeyboard() }),
                 placeholder = {
                     Text("Optional note (e.g., sharp pinch in right elbow on bench)")
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
             Button(
-                onClick = { onIntent(CheckInIntent.SubmitCheckIn) },
+                onClick = onSubmit,
                 enabled = !uiState.isAssessing,
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -196,6 +275,7 @@ private fun ScoreSliderSection(
             onValueChange = { onScoreChanged(it.roundToInt()) },
             valueRange = 0f..10f,
             steps = 9,
+            modifier = Modifier.semantics { contentDescription = label },
         )
     }
 }
@@ -208,7 +288,7 @@ private fun AssessmentResultCard(
 ) {
     val (bgColor, textColor, badgeText) = readinessVisuals(assessment.readinessLevel)
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
         colors = CardDefaults.cardColors(containerColor = bgColor),
     ) {
         Column(
